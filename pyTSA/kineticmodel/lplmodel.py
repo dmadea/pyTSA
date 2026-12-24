@@ -176,6 +176,16 @@ class LPLModel(KineticModel):
     def arrhenius(E: np.ndarray, T: np.ndarray) -> np.ndarray:
         """Boltzmann factor exp(-E / kB*T); E in eV, T in K."""
         return np.exp(-E / (KB_EV * T))
+
+    @staticmethod
+    def tunneling_rate(r: np.ndarray, beta: float = 1, s0: float = 1e13) -> np.ndarray:
+        """Tunneling rate exp(-2 beta r) exp(-E / kB*T); r in nm, T in K, s0 is the prefactor."""
+        return s0 * np.exp(-2 * beta * r)
+
+    @staticmethod
+    def arrhenius_rate(E: np.ndarray, T: np.ndarray, s0: float = 1e13) -> np.ndarray:
+        """Arrhenius rate exp(-E / kB*T); E in eV, T in K, s0 is the prefactor."""
+        return s0 * np.exp(-E / (KB_EV * T))
     
     @staticmethod
     def miller_abraham_rate(r: np.ndarray, E: np.ndarray, T: float, beta: float = 1, s0: float = 1e13) -> np.ndarray:
@@ -246,6 +256,21 @@ class LPLModel(KineticModel):
     def capture_rates(self, params: Parameters, T: float) -> np.ndarray:
         """Thermally activated trap-filling rate k_sep(E, T) on the trap-depth grid ``self.Es``."""
         return params['k_sep_0'].value * self.arrhenius(params['xi_sep'].value * self.Es, T)
+
+    def get_xs(self, params: Parameters, axis: Literal['E', 'r']) -> np.ndarray:
+        params = self.params if params is None else params
+
+    def get_rho_0_1D(self, params: Parameters, axis: Literal['E', 'r']) -> np.ndarray:
+        params = self.params if params is None else params
+
+        if axis == 'E':
+            xs = np.linspace(self.E_min, self.E_max, self.n_E)
+        elif axis == 'r':
+            xs = np.linspace(self.r_min, self.r_max, self.n_r)
+        else:
+            raise ValueError(f"Unknown axis {axis!r}; use one of 'E', 'r'.")
+
+        return self._distribution(params, axis, xs)
 
     def get_rho_0(self, params: Parameters | None = None) -> np.ndarray:
         params = self.params if params is None else params
@@ -845,11 +870,11 @@ class LPLModel(KineticModel):
 
 
 
-class LPLModelSimple(LPLModel):
+class LPLModelSimple1D(LPLModel):
     """
 
     No excited state, just traps and quantum yield of charge separation.
-    No charge capacity
+    No charge capacity, 1D both manifolds r or E or 2D (r and E)
 
     Attributes
     ----------
@@ -891,11 +916,19 @@ class LPLModelSimple(LPLModel):
 
     name = "LPL model with no excited state, just traps"
 
+    def __init__(self, dataset: Dataset | None = None, n_species: int = 1, set_model: bool = False):
+        super().__init__(dataset, n_species, set_model)
+
+        self.manifold: Literal['E', 'r', 'Er'] = 'E'
 
     def init_params(self) -> Parameters:
         params = super(LPLModel, self).init_params()
 
-        self._add_distribution_params(params, 'E')
+        if self.manifold == 'E' or self.manifold == 'Er':
+            self._add_distribution_params(params, 'E')
+
+        if self.manifold == 'r' or self.manifold == 'Er':
+            self._add_distribution_params(params, 'r')
 
         params.add('log_s0', value=13, min=5, max=20, vary=False)
         # quantum yield of charge separation
@@ -903,10 +936,16 @@ class LPLModelSimple(LPLModel):
 
         return params
 
+    @property
+    def n_ode_states(self) -> int:
+        """Number of ODE state variables (species + trap bins)."""
+        return 1 + self.n_E + self.n_r
 
     def simulate(self, params: Parameters | None = None, times: np.ndarray | None = None) -> np.ndarray:
 
         params = self.params if params is None else params
+
+        assert self.temp_fun is not None, "Temperature function is not provided"
 
         # if exposure_time_s is 0 or None, accumulation phase is skipped
 
@@ -925,12 +964,39 @@ class LPLModelSimple(LPLModel):
 
 
         # for this simple model, use analytical solution only
+        # check if we have isothermal or non-isothermal charging
+        isothermal_acc = np.all(np.abs(self.temp_fun(self.t_lpl) - self.temp_fun(self.t_lpl[0])) < 1e-6)
+   
+        log_s0, beta = params['log_s0'].value, params['beta'].value
+        s0 = 10 ** log_s0
 
-        
+        if do_acc:
+            self.t_acum = np.linspace(0, self.exposure_time_s, 100)
+            if self.manifold == 'E':
+                # assume isothermal charging
+                rho_0 = self.get_rho_0_1D(params, 'E')
+                ki = self.arrhenius_rate(self.Es, self.temp_fun(self.t_lpl[0]), s0)
+                dist, c = u0[1:], rho_0 * self.I0 / ki
+            elif self.manifold == 'r':
+                rho_0 = self.get_rho_0_1D(params, 'r')
+                ki = self.tunneling_rate(self.rs, beta, s0)
+                dist, c = u0[1:], rho_0 * self.I0 / ki
+            elif self.manifold == 'Er':
+                rho_0_r, rho_0_E = self.get_rho_0_2D(params)
+                rho_0 = rho_0_r[:, None] * rho_0_E[None, :]
+                ki = self.miller_abraham_rate(self.rs[:, None], self.Es[None, :], self.temp_fun(self.t_lpl[0]), beta, s0)
+                dist, c = u0[1:], rho_0 * self.I0 / ki
+                dist = dist.reshape(self.n_r, self.n_E)
+                
+            self.accum_phase_solution = (c + (dist - c) * np.exp(-ki * self.t_acum)).ravel()
 
+        u0 = self.accum_phase_solution if do_acc else u0
 
-        if acc_solution is not None:
-            self.accum_phase_solution = acc_solution
+        if isothermal_acc:
+            pass
+
+        self.dec_phase_solution = self.accum_phase_solution * np.exp(-ki * self.t_lpl)
+
         self.lpl_phase_solution = dec_solution
 
         if self.post_simulate_callback is not None:
