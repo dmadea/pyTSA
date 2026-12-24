@@ -845,6 +845,102 @@ class LPLModel(KineticModel):
 
 
 
+class LPLModelSimple(LPLModel):
+    """
+
+    No excited state, just traps and quantum yield of charge separation.
+    No charge capacity
+
+    Attributes
+    ----------
+
+    Methods
+    -------
+
+    ODE:
+
+    just thermal decay:
+
+    accumulation phase:
+        rho_i(t) = -k_i * rho_i(t) + phi_CS * I(t)
+
+    recombination phase:
+        I(t) = 0
+
+    arrhenius rate:
+    ki(T) = s0 * exp(-E_i / k_B T)
+
+    tc = sum(rho_i(t))
+
+    LPL(t) = amp_LPL *  -d tc(t) / dt
+
+    addition of separate distance-only dependent trap-distribution
+
+    accumulation phase:
+        rho_i(t) = -k_T_i * rho_i(t) + phi_CS * I(t)
+        ksi_i(t) = -k_r_i * ksi_i(t) + phi_CS * I(t)
+
+    ki(r) = s0 * exp(-2 beta_i r)
+
+    tc = sum(rho_i(t)) + sum(ksi_i(t))
+
+    LPL(t) = amp_LPL *  -d tc(t) / dt
+
+
+    """
+
+    name = "LPL model with no excited state, just traps"
+
+
+    def init_params(self) -> Parameters:
+        params = super(LPLModel, self).init_params()
+
+        self._add_distribution_params(params, 'E')
+
+        params.add('log_s0', value=13, min=5, max=20, vary=False)
+        # quantum yield of charge separation
+        params.add('phi_CS', value=1e5, min=0, max=1e10, vary=True)
+
+        return params
+
+
+    def simulate(self, params: Parameters | None = None, times: np.ndarray | None = None) -> np.ndarray:
+
+        params = self.params if params is None else params
+
+        # if exposure_time_s is 0 or None, accumulation phase is skipped
+
+        if self.initial_state is None:
+            u0 = np.zeros(self.n_ode_states)
+        else:
+            u0 = self.initial_state
+
+        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c) # light intensity in photons / s
+
+        do_acc = self.exposure_time_s is not None and self.exposure_time_s > 0
+
+        self.t_lpl = self.dataset.times if self.dataset is not None else times
+        if self.t_lpl is None:
+            raise ValueError("times are not provided")
+
+
+        # for this simple model, use analytical solution only
+
+        
+
+
+        if acc_solution is not None:
+            self.accum_phase_solution = acc_solution
+        self.lpl_phase_solution = dec_solution
+
+        if self.post_simulate_callback is not None:
+            self.post_simulate_callback(self)
+
+        self.process_solution(params)
+
+
+
+
 class LPLModelCT(LPLModel):
     """
 
