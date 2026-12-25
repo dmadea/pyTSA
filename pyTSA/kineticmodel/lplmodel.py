@@ -11,8 +11,9 @@ from lmfit.minimizer import MinimizerResult
 from abc import abstractmethod
 from enum import Enum, auto
 
+from numba import njit
 from scipy.integrate import solve_ivp
-from scipy.stats import skewnorm
+from scipy.special import ndtr
 
 
 from ..dataset import Dataset
@@ -35,12 +36,12 @@ from scipy.constants import Boltzmann
 KB_EV = Boltzmann / sc.e
 
 
-def save_matrix(dim0: np.iterable, dim1: np.iterable, matrix: np.ndarray, fname='output.txt', delimiter='\t', encoding='utf8', transpose=False):
+def save_matrix(dim0: np.iterable, dim1: np.iterable, matrix: np.ndarray, fname="output.txt", delimiter="\t", encoding="utf8", transpose=False):
     mat = np.vstack((dim0, matrix.T)) if transpose else np.vstack((dim1, matrix))
-    buffer = delimiter + delimiter.join(f"{num}" for num in (dim1 if transpose else dim0)) + '\n'
-    buffer += '\n'.join(delimiter.join(f"{num}" for num in row) for row in mat.T)
+    buffer = delimiter + delimiter.join(f"{num}" for num in (dim1 if transpose else dim0)) + "\n"
+    buffer += "\n".join(delimiter.join(f"{num}" for num in row) for row in mat.T)
 
-    with open(fname, 'w', encoding=encoding) as f:
+    with open(fname, "w", encoding=encoding) as f:
         f.write(buffer)
 
 
@@ -57,8 +58,8 @@ def _phi2(x: np.ndarray) -> np.ndarray:
     x = np.asarray(x, dtype=float)
     small = x < 1e-3
     xs = np.where(small, 1.0, x)
-    series = 0.5 - x / 6 + x ** 2 / 24 - x ** 3 / 120
-    return np.where(small, series, (xs + np.expm1(-xs)) / xs ** 2)
+    series = 0.5 - x / 6 + x**2 / 24 - x**3 / 120
+    return np.where(small, series, (xs + np.expm1(-xs)) / xs**2)
 
 
 def _exp_convolution(lam: np.ndarray, kappa: np.ndarray, h: float) -> np.ndarray:
@@ -69,6 +70,205 @@ def _exp_convolution(lam: np.ndarray, kappa: np.ndarray, h: float) -> np.ndarray
     lam = lam[:, None]
     kappa = kappa[None, :]
     return np.exp(-np.minimum(lam, kappa) * h) * h * _phi1(np.abs(lam - kappa) * h)
+
+
+@njit(cache=True)
+def _phi1_nb(x: float) -> float:
+    if x < 1e-8:
+        return 1.0 - 0.5 * x
+    return -np.expm1(-x) / x
+
+
+@njit(cache=True)
+def _iso_charge_nb(rho0, k, gen, times, w, rho_out, flux_out, add_flux):
+    n = rho0.shape[0]
+    nt = times.shape[0]
+    if not add_flux:
+        for j in range(nt):
+            flux_out[j] = 0.0
+    # bin-major: rho_out[i, :] is contiguous in C order
+    for i in range(n):
+        rho_i = rho0[i]
+        ki = k[i]
+        gi = gen[i]
+        wki = w[i] * ki
+        for j in range(nt):
+            t = times[j]
+            kt = ki * t
+            rho = rho_i * np.exp(-kt) + gi * t * _phi1_nb(kt)
+            rho_out[i, j] = rho
+            flux_out[j] += wki * rho
+
+
+@njit(cache=True)
+def _iso_decay_nb(rho0, k, times, w, rho_out, flux_out, add_flux):
+    n = rho0.shape[0]
+    nt = times.shape[0]
+    if not add_flux:
+        for j in range(nt):
+            flux_out[j] = 0.0
+    for i in range(n):
+        rho_i = rho0[i]
+        ki = k[i]
+        wki = w[i] * ki
+        for j in range(nt):
+            rho = rho_i * np.exp(-ki * times[j])
+            rho_out[i, j] = rho
+            flux_out[j] += wki * rho
+
+
+@njit(cache=True)
+def _tl_decay_E_nb(rho, Es, s0, times, T_mid, w, rho_out, flux_out, add_flux):
+    n = Es.shape[0]
+    nt = times.shape[0]
+    t_prev = 0.0
+    inv_kb = 1.0 / KB_EV
+    for j in range(nt):
+        t = times[j]
+        dt = t - t_prev
+        inv_kT = inv_kb / T_mid[j]
+        flux = 0.0
+        for i in range(n):
+            ki = s0 * np.exp(-Es[i] * inv_kT)
+            rho[i] *= np.exp(-ki * dt)
+            rho_out[i, j] = rho[i]
+            flux += w[i] * ki * rho[i]
+        if add_flux:
+            flux_out[j] += flux
+        else:
+            flux_out[j] = flux
+        t_prev = t
+
+
+@njit(cache=True)
+def _tl_decay_2d_nb(rho, k_tun, Es, times, T_mid, w, rho_out, flux_out):
+    """Midpoint TL decay on a flattened (r, E) grid. k(r, E, T) = k_tun(r) exp(-E / k_B T)."""
+    nr = k_tun.shape[0]
+    nE = Es.shape[0]
+    nt = times.shape[0]
+    t_prev = 0.0
+    inv_kb = 1.0 / KB_EV
+    for j in range(nt):
+        dt = times[j] - t_prev
+        inv_kT = inv_kb / T_mid[j]
+        flux = 0.0
+        idx = 0
+        for ir in range(nr):
+            k_r = k_tun[ir]
+            for ie in range(nE):
+                ki = k_r * np.exp(-Es[ie] * inv_kT)
+                rho[idx] *= np.exp(-ki * dt)
+                rho_out[idx, j] = rho[idx]
+                flux += w[idx] * ki * rho[idx]
+                idx += 1
+        flux_out[j] = flux
+        t_prev = times[j]
+
+
+@njit(cache=True)
+def _front_energy_nb(Es, cum_capacity, Q):
+    """Trap depth reached by filling capacity Q from the shallow side."""
+    if Q <= 0.0:
+        return Es[0]
+    if Q >= cum_capacity[cum_capacity.shape[0] - 1]:
+        return Es[Es.shape[0] - 1]
+    for i in range(1, cum_capacity.shape[0]):
+        if cum_capacity[i] >= Q:
+            c0 = cum_capacity[i - 1]
+            c1 = cum_capacity[i]
+            if c1 <= c0:
+                return Es[i]
+            f = (Q - c0) / (c1 - c0)
+            return Es[i - 1] + f * (Es[i] - Es[i - 1])
+    return Es[Es.shape[0] - 1]
+
+
+@njit(cache=True)
+def _charge_dose_E_nb(rho_start, rho0, k, Es, fill, times, w, pref, T, s0, rho_out, flux_out, add_flux):
+    """Charge E-traps with rho_0 as capacity. Deeper traps open as stored charge raises the filling front."""
+    n = Es.shape[0]
+    nt = times.shape[0]
+    rho = rho_start.copy()
+    cum = np.zeros(n)
+    for i in range(1, n):
+        cum[i] = cum[i - 1] + 0.5 * (rho0[i - 1] + rho0[i]) * (Es[i] - Es[i - 1])
+
+    kT = KB_EV * T
+    if kT < 1e-12:
+        kT = 1e-12
+    # traps shallower than this empty during charging, so the front starts at the shallowest traps that can hold charge
+    E_th = kT * np.log(max(s0, 1.0) / max(pref, 1e-30))
+
+    if not add_flux:
+        flux_out[0] = 0.0
+    flux = 0.0
+    for i in range(n):
+        rho_out[i, 0] = rho[i]
+        flux += w[i] * k[i] * rho[i]
+    flux_out[0] += flux
+
+    t_prev = times[0]
+    nsub = 4
+    for j in range(1, nt):
+        dt_total = times[j] - t_prev
+        if dt_total > 0.0:
+            dt = dt_total / nsub
+            for _ in range(nsub):
+                Q = 0.0
+                for i in range(n):
+                    Q += w[i] * rho[i]
+                E_F = _front_energy_nb(Es, cum, Q)
+                if E_F < E_th:
+                    E_F = E_th
+                if E_F > Es[n - 1]:
+                    E_F = Es[n - 1]
+                for i in range(n):
+                    access = 1.0 / (1.0 + np.exp((Es[i] - E_F) / kT))
+                    rate = pref * fill[i] * access
+                    kappa = k[i] + rate
+                    if kappa < 1e-30:
+                        rho[i] = rho[i] + rate * rho0[i] * dt
+                    else:
+                        rho_eq = rate * rho0[i] / kappa
+                        rho[i] = rho_eq + (rho[i] - rho_eq) * np.exp(-kappa * dt)
+                    if rho[i] > rho0[i]:
+                        rho[i] = rho0[i]
+                    elif rho[i] < 0.0:
+                        rho[i] = 0.0
+        flux = 0.0
+        for i in range(n):
+            rho_out[i, j] = rho[i]
+            flux += w[i] * k[i] * rho[i]
+        if add_flux:
+            flux_out[j] += flux
+        else:
+            flux_out[j] = flux
+        t_prev = times[j]
+
+
+@njit(cache=True)
+def _charge_capacity_nb(rho_start, rho0, k, times, w, pref, rho_out, flux_out, add_flux):
+    """Charge traps with capacity rho_0 and a dose-independent filling rate."""
+    n = rho0.shape[0]
+    nt = times.shape[0]
+    if not add_flux:
+        for j in range(nt):
+            flux_out[j] = 0.0
+    for i in range(n):
+        ki = k[i]
+        kappa = ki + pref
+        if kappa < 1e-30:
+            rho_eq = rho0[i]
+        else:
+            rho_eq = pref * rho0[i] / kappa
+        wki = w[i] * ki
+        rho_i = rho_start[i]
+        for j in range(nt):
+            rho = rho_eq + (rho_i - rho_eq) * np.exp(-kappa * times[j])
+            if rho > rho0[i]:
+                rho = rho0[i]
+            rho_out[i, j] = rho
+            flux_out[j] += wki * rho
 
 
 def _exp_convolutions(lam: np.ndarray, kappa: np.ndarray, h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -89,12 +289,12 @@ class EmitterSystem:
 
     ``k_sep`` may be a scalar or an array over the (flattened) trap bins.
     """
+
     M: np.ndarray
     g: np.ndarray
     f: np.ndarray
     c: np.ndarray
     k_sep: float | np.ndarray
-
 
 
 class LPLModel(KineticModel):
@@ -110,14 +310,13 @@ class LPLModel(KineticModel):
 
     name = "LPL model"
 
-
     def __init__(self, dataset: Dataset | None = None, n_species: int = 1, set_model: bool = False):
 
         self.exposure_time_s: float = 1
         self.lambda_irr_nm = 365
         self.P_irr_mW = 2
-        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c) # light intensity in photons / s
-        self.data_type: Literal['LPL', 'PMA'] = 'LPL'
+        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c)  # light intensity in photons / s
+        self.data_type: Literal["LPL", "PMA"] = "LPL"
         # self.temp_dep_rates: list[str] = []
         self.n_E: int = 80  # number of points to simulate the gaussian distribution of trap depths
         self.n_r: int = 50  # number of points to simulate the radial distribution for tunneling
@@ -135,7 +334,7 @@ class LPLModel(KineticModel):
         self.penalize_failed_integration: bool = True  # during fitting, failed ODE solves give penalty residuals instead of raising
         # 'ode': stiff BDF integration of the full model; 'semianalytical': exact propagation assuming negligible
         # retrapping during the decay (see build_semianalytical_emitter)
-        self.simulation_method: Literal['ode', 'semianalytical'] = 'ode'
+        self.simulation_method: Literal["ode", "semianalytical"] = "ode"
         self.semianalytical_n_steps: int = 2000  # uniform sub-steps added to the time grid when T(t) is not constant
 
         self.Es: np.ndarray = None
@@ -161,14 +360,14 @@ class LPLModel(KineticModel):
     def init_params(self) -> Parameters:
         params = super(LPLModel, self).init_params()
 
-        self._add_distribution_params(params, 'E')
+        self._add_distribution_params(params, "E")
 
-        params.add('log_s0', value=13, min=5, max=20, vary=False)
-        params.add('beta', value=1, min=0, max=np.inf, vary=False)  # for Miller-Abraham rate constant
+        params.add("log_s0", value=13, min=5, max=20, vary=False)
+        params.add("beta", value=1, min=0, max=np.inf, vary=False)  # for Miller-Abraham rate constant
 
         # trap filling k_sep(E, T) = k_sep_0 exp(-xi_sep E / k_B T); xi_sep = 0 gives a constant k_sep_0
-        params.add('k_sep_0', value=1e5, min=0, max=1e10, vary=True)
-        params.add('xi_sep', value=0, min=0, max=np.inf, vary=False)
+        params.add("k_sep_0", value=1e5, min=0, max=1e10, vary=True)
+        params.add("xi_sep", value=0, min=0, max=np.inf, vary=False)
 
         return params
 
@@ -183,10 +382,10 @@ class LPLModel(KineticModel):
         return s0 * np.exp(-2 * beta * r)
 
     @staticmethod
-    def arrhenius_rate(E: np.ndarray, T: np.ndarray, s0: float = 1e13) -> np.ndarray:
+    def arrhenius_rate(E: np.ndarray, T: np.ndarray | float, s0: float = 1e13) -> np.ndarray:
         """Arrhenius rate exp(-E / kB*T); E in eV, T in K, s0 is the prefactor."""
         return s0 * np.exp(-E / (KB_EV * T))
-    
+
     @staticmethod
     def miller_abraham_rate(r: np.ndarray, E: np.ndarray, T: float, beta: float = 1, s0: float = 1e13) -> np.ndarray:
         # r is in nm, E is in eV, T is in K, beta is the tunneling factor, s0 is the prefactor
@@ -194,7 +393,7 @@ class LPLModel(KineticModel):
 
     @staticmethod
     def gaussian(Es: np.ndarray, mu: float, sigma: float) -> np.ndarray:
-        return np.exp(-(Es - mu)**2 / (2 * sigma**2)) / (sigma * np.sqrt(2 * np.pi))
+        return np.exp(-((Es - mu) ** 2) / (2 * sigma**2)) / (sigma * np.sqrt(2 * np.pi))
 
     @staticmethod
     def trapezoid_weights(xs: np.ndarray) -> np.ndarray:
@@ -215,73 +414,78 @@ class LPLModel(KineticModel):
         y[-1] /= 2
         return np.outer(x, y)
 
-    def _distribution_options(self, axis: Literal['E', 'r']) -> tuple[int, bool]:
-        if axis == 'E':
+    def _distribution_options(self, axis: Literal["E", "r"]) -> tuple[int, bool]:
+        if axis == "E":
             return self.n_gaussians_trap_depth, self.add_exp_distribution_trap_depth
         return self.n_gaussians_tunneling, self.add_exp_distribution_tunneling
 
-    def _add_distribution_params(self, params: Parameters, axis: Literal['E', 'r']):
+    def _add_distribution_params(self, params: Parameters, axis: Literal["E", "r"]):
         """Skew-normal components (+ optional exponential) of the trap-depth ('E') or tunneling ('r') distribution."""
         n_gaussians, add_exp = self._distribution_options(axis)
-        if axis == 'E':
+        if axis == "E":
             loc, scale, x_min, x_max = 1, 0.2, 0.3, self.E_max
         else:
             loc, scale, x_min, x_max = 5, 2, self.r_min, self.r_max
 
         for i in range(n_gaussians):
-            params.add(f'log_rho_amp_{axis}_{i}', value=0, min=-30, max=30, vary=True)
-            params.add(f'rho_loc_{axis}_{i}', value=loc, min=x_min, max=x_max, vary=True)
-            params.add(f'rho_scale_{axis}_{i}', value=scale, min=0.001, max=x_max, vary=True)
-            params.add(f'rho_skew_{axis}_{i}', value=0, min=-20, max=20, vary=True)
+            params.add(f"log_rho_amp_{axis}_{i}", value=0, min=-30, max=30, vary=True)
+            params.add(f"rho_loc_{axis}_{i}", value=loc, min=x_min, max=x_max, vary=True)
+            params.add(f"rho_scale_{axis}_{i}", value=scale, min=0.001, max=x_max, vary=True)
+            params.add(f"rho_skew_{axis}_{i}", value=0, min=-20, max=20, vary=True)
 
         if add_exp:
-            params.add(f'rho_exp_amp_{axis}', value=1, min=0, max=np.inf, vary=True)
-            params.add(f'rho_exp_lambda_{axis}', value=10, min=0, max=np.inf, vary=True)
+            params.add(f"rho_exp_amp_{axis}", value=1, min=0, max=np.inf, vary=True)
+            params.add(f"rho_exp_lambda_{axis}", value=10, min=0, max=np.inf, vary=True)
 
-    def _distribution(self, params: Parameters, axis: Literal['E', 'r'], xs: np.ndarray) -> np.ndarray:
+    def _distribution(self, params: Parameters, axis: Literal["E", "r"], xs: np.ndarray) -> np.ndarray:
         n_gaussians, add_exp = self._distribution_options(axis)
         rho = np.zeros(xs.size)
+        inv_sqrt_2pi = 0.3989422804014327
         for i in range(n_gaussians):
-            rho += 10 ** params[f'log_rho_amp_{axis}_{i}'].value * skewnorm.pdf(
-                xs, params[f'rho_skew_{axis}_{i}'].value,
-                loc=params[f'rho_loc_{axis}_{i}'].value,
-                scale=params[f'rho_scale_{axis}_{i}'].value,
+            scale = params[f"rho_scale_{axis}_{i}"].value
+            z = (xs - params[f"rho_loc_{axis}_{i}"].value) / scale
+            rho += (
+                (10 ** params[f"log_rho_amp_{axis}_{i}"].value)
+                * (2.0 / scale)
+                * inv_sqrt_2pi
+                * np.exp(-0.5 * z * z)
+                * ndtr(params[f"rho_skew_{axis}_{i}"].value * z)
             )
 
         if add_exp:
-            rho += params[f'rho_exp_amp_{axis}'].value * np.exp(-xs / params[f'rho_exp_lambda_{axis}'].value)
+            rho += params[f"rho_exp_amp_{axis}"].value * np.exp(-xs / params[f"rho_exp_lambda_{axis}"].value)
 
         return rho
 
     def capture_rates(self, params: Parameters, T: float) -> np.ndarray:
         """Thermally activated trap-filling rate k_sep(E, T) on the trap-depth grid ``self.Es``."""
-        return params['k_sep_0'].value * self.arrhenius(params['xi_sep'].value * self.Es, T)
+        return params["k_sep_0"].value * self.arrhenius(params["xi_sep"].value * self.Es, T)
 
-    def get_xs(self, params: Parameters, axis: Literal['E', 'r']) -> np.ndarray:
+    def get_xs(self, params: Parameters, axis: Literal["E", "r"]) -> np.ndarray:
         params = self.params if params is None else params
 
-    def get_rho_0_1D(self, params: Parameters, axis: Literal['E', 'r']) -> np.ndarray:
+    def get_rho_0_1D(self, params: Parameters, axis: Literal["E", "r"]) -> tuple[np.ndarray, np.ndarray]:
         params = self.params if params is None else params
 
-        if axis == 'E':
+        if axis == "E":
             xs = np.linspace(self.E_min, self.E_max, self.n_E)
-        elif axis == 'r':
+        elif axis == "r":
             xs = np.linspace(self.r_min, self.r_max, self.n_r)
         else:
             raise ValueError(f"Unknown axis {axis!r}; use one of 'E', 'r'.")
 
-        return self._distribution(params, axis, xs)
+        return xs, self._distribution(params, axis, xs)
 
     def get_rho_0(self, params: Parameters | None = None) -> np.ndarray:
         params = self.params if params is None else params
         self.Es = np.linspace(self.E_min, self.E_max, self.n_E)
-        return self._distribution(params, 'E', self.Es)
+        return self._distribution(params, "E", self.Es)
 
     def get_rho_0_2D(self, params: Parameters | None = None) -> tuple[np.ndarray, np.ndarray]:
         params = self.params if params is None else params
         self.Es = np.linspace(self.E_min, self.E_max, self.n_E)
         self.rs = np.linspace(self.r_min, self.r_max, self.n_r)
-        return self._distribution(params, 'r', self.rs), self._distribution(params, 'E', self.Es)
+        return self._distribution(params, "r", self.rs), self._distribution(params, "E", self.Es)
 
     def build_saturable_rhs_jac(self, params: Parameters, T_fun: Callable, I_fun: Callable):
         raise NotImplementedError("This method is not implemented for the base LPLModel class.")
@@ -302,7 +506,7 @@ class LPLModel(KineticModel):
 
     def trap_release_rates(self, params: Parameters, T: float | np.ndarray) -> np.ndarray:
         """Release rate of each trap bin at temperature ``T``; ``T`` may be a column (n, 1) giving (n, n_bins)."""
-        return 10 ** params['log_s0'].value * self.arrhenius(self.Es, T)
+        return 10 ** params["log_s0"].value * self.arrhenius(self.Es, T)
 
     def simulate(self, params: Parameters | None = None, times: np.ndarray | None = None) -> np.ndarray:
         params = self.params if params is None else params
@@ -314,7 +518,7 @@ class LPLModel(KineticModel):
         else:
             u0 = self.initial_state
 
-        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c) # light intensity in photons / s
+        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c)  # light intensity in photons / s
 
         do_acc = self.exposure_time_s is not None and self.exposure_time_s > 0
 
@@ -322,7 +526,7 @@ class LPLModel(KineticModel):
         if self.t_lpl is None:
             raise ValueError("times are not provided")
 
-        simulators = {'ode': self._simulate_ode, 'semianalytical': self._simulate_semianalytical}
+        simulators = {"ode": self._simulate_ode, "semianalytical": self._simulate_semianalytical}
         if self.simulation_method not in simulators:
             raise ValueError(f"Unknown simulation_method {self.simulation_method!r}; use one of {list(simulators)}.")
 
@@ -438,8 +642,9 @@ class LPLModel(KineticModel):
             lam, V = lam.real, V.real
         return np.maximum(lam, 0.0), V, np.linalg.inv(V)
 
-    def _charge_semianalytical(self, params: Parameters, t_record: np.ndarray, n_start: np.ndarray,
-                               rho_start: np.ndarray, rho_0: np.ndarray, w: np.ndarray, N_tot: float) -> np.ndarray:
+    def _charge_semianalytical(
+        self, params: Parameters, t_record: np.ndarray, n_start: np.ndarray, rho_start: np.ndarray, rho_0: np.ndarray, w: np.ndarray, N_tot: float
+    ) -> np.ndarray:
         """Charging under constant illumination I0; returns states (n_species + n_bins, len(t_record)).
 
         Emitter states are propagated in the eigenbasis of M (including their capture loss), so their own decay
@@ -516,8 +721,7 @@ class LPLModel(KineticModel):
         lam, V, V_inv = self._emitter_eigensystem(np.stack([s.M for s in systems]))
         return lam, V, V_inv, np.stack([s.f for s in systems])
 
-    def _decay_semianalytical(self, params: Parameters, t_record: np.ndarray, n_start: np.ndarray,
-                              rho_start: np.ndarray, w: np.ndarray) -> np.ndarray:
+    def _decay_semianalytical(self, params: Parameters, t_record: np.ndarray, n_start: np.ndarray, rho_start: np.ndarray, w: np.ndarray) -> np.ndarray:
         """Light-off decay without retrapping; returns states (n_species + n_bins, len(t_record)).
 
         Trap bins decay independently, rho(t) = rho(0) exp(-int k dt), with the midpoint rate per step.
@@ -543,7 +747,7 @@ class LPLModel(KineticModel):
         chunk = max(1, int(4e6 // (n_modes * rho_start.size)))
         for s in range(0, n_steps, chunk):
             sl = slice(s, s + chunk)
-            k_b = self.trap_release_rates(params, T_nodes[s + 1:s + 1 + chunk, None])  # (c, n_bins) at step ends
+            k_b = self.trap_release_rates(params, T_nodes[s + 1 : s + 1 + chunk, None])  # (c, n_bins) at step ends
             k_a = np.vstack((k_a0, k_b[:-1]))
             k_mid = self.trap_release_rates(params, T_steps[sl, None])
             log_surv_b = log_surv_a + np.cumsum(k_mid * h[sl, None], axis=0)
@@ -551,9 +755,9 @@ class LPLModel(KineticModel):
 
             lam_c = lam if const else lam[sl]
             K0, K1 = _exp_convolutions(lam_c[:, :, None], k_mid[:, None, :], h[sl][:, None, None])
-            release[sl] = np.einsum('ce,cme->cm', wr * k_a, K0)
-            if np.ptp(T_nodes[s:s + 1 + chunk]) > 0:
-                release[sl] += np.einsum('ce,cme->cm', wr * (k_b - k_a), K1)
+            release[sl] = np.einsum("ce,cme->cm", wr * k_a, K0)
+            if np.ptp(T_nodes[s : s + 1 + chunk]) > 0:
+                release[sl] += np.einsum("ce,cme->cm", wr * (k_b - k_a), K1)
 
             in_chunk = (rec_idx > s) & (rec_idx <= s + k_b.shape[0])
             rho_rec[in_chunk] = rho_start * np.exp(-log_surv_b[rec_idx[in_chunk] - s - 1])
@@ -572,7 +776,7 @@ class LPLModel(KineticModel):
                 Y[j + 1] = y
             n_nodes = Y @ V[0].T
         else:
-            fm = np.einsum('jmn,jn->jm', V_inv, f)
+            fm = np.einsum("jmn,jn->jm", V_inv, f)
             n = np.array(n_start, dtype=float)
             for j in range(n_steps):
                 n = V[j] @ (decay[j] * (V_inv[j] @ n) + fm[j] * release[j])
@@ -589,17 +793,17 @@ class LPLModel(KineticModel):
         method = self.simulation_method
         result = {}
         try:
-            for m in ('ode', 'semianalytical'):
+            for m in ("ode", "semianalytical"):
                 self.simulation_method = m
                 t0 = time.perf_counter()
                 self.simulate(params, times)
-                result[f'{m}_time_s'] = time.perf_counter() - t0
+                result[f"{m}_time_s"] = time.perf_counter() - t0
                 result[m] = np.array(self.matrix_opt, copy=True)
         finally:
             self.simulation_method = method
 
-        result['t'] = self.t_lpl
-        result['max_rel_dev'] = np.max(np.abs(result['semianalytical'] - result['ode'])) / np.max(np.abs(result['ode']))
+        result["t"] = self.t_lpl
+        result["max_rel_dev"] = np.max(np.abs(result["semianalytical"] - result["ode"])) / np.max(np.abs(result["ode"]))
         return result
 
     def process_solution(self, params: Parameters | None = None):
@@ -608,19 +812,38 @@ class LPLModel(KineticModel):
     def _is_2d_trap_grid(self, rho_flat: np.ndarray) -> bool:
         return rho_flat.size == self.n_E * self.n_r
 
-    def get_trap_marginal(self, rho_flat: np.ndarray, dim: Literal['E', 'r']):
+    def get_trap_marginal(self, rho_flat: np.ndarray, dim: Literal["E", "r"]):
         """Marginalize a flattened trap density onto ``E`` or ``r``.
 
-        For 1-D models only ``dim='E'`` is valid. For 2-D ``(r, E)`` grids,
-        ``dim='E'`` integrates over ``r`` and ``dim='r'`` integrates over ``E``.
+        A 1-D ``E`` or ``r`` manifold is returned on that axis. Separate ``Er``
+        manifolds are stored as ``[E bins..., r bins...]``. For 2-D ``(r, E)``
+        grids, ``dim='E'`` integrates over ``r`` and ``dim='r'`` integrates over ``E``.
 
         Returns
         -------
         x, rho_m, rho0_m : axis values, marginal density, and empty-trap marginal
         """
-        if not self._is_2d_trap_grid(rho_flat):
-            if dim != 'E':
-                raise ValueError("Radial trap marginals require a 2D (r, E) trap grid.")
+        rho_flat = np.asarray(rho_flat)
+        manifold = getattr(self, "manifold", None)
+
+        if manifold == "r" or (manifold is None and dim == "r" and rho_flat.size == self.n_r and not self._is_2d_trap_grid(rho_flat)):
+            if dim != "r":
+                raise ValueError("An r-only trap manifold has no E marginal.")
+            self.rs, rho0_r = self.get_rho_0_1D(self.params, axis="r")
+            return self.rs, rho_flat, rho0_r
+
+        if manifold == "Er":
+            if dim == "E":
+                self.Es, rho0_E = self.get_rho_0_1D(self.params, axis="E")
+                return self.Es, rho_flat[: self.n_E], rho0_E
+            if dim == "r":
+                self.rs, rho0_r = self.get_rho_0_1D(self.params, axis="r")
+                return self.rs, rho_flat[self.n_E : self.n_E + self.n_r], rho0_r
+            raise ValueError(f"Unknown trap marginal dimension {dim!r}; use 'E' or 'r'.")
+
+        if manifold == "E" or not self._is_2d_trap_grid(rho_flat):
+            if dim != "E":
+                raise ValueError("Radial trap marginals require an r manifold or a 2D (r, E) trap grid.")
             if self.Es is None:
                 self.get_rho_0()
             return self.Es, rho_flat, self.get_rho_0()
@@ -633,9 +856,9 @@ class LPLModel(KineticModel):
         wE = self.trapezoid_weights(self.Es)
         rho0 = np.outer(*self.get_rho_0_2D())
 
-        if dim == 'E':
+        if dim == "E":
             return self.Es, np.sum(wr[:, None] * rho, axis=0), np.sum(wr[:, None] * rho0, axis=0)
-        if dim == 'r':
+        if dim == "r":
             return self.rs, np.sum(wE[None, :] * rho, axis=1), np.sum(wE[None, :] * rho0, axis=1)
         raise ValueError(f"Unknown trap marginal dimension {dim!r}; use 'E' or 'r'.")
 
@@ -645,9 +868,23 @@ class LPLModel(KineticModel):
                 raise RuntimeError("Call simulate() or fit() before plotting.")
             self.simulate()
 
-    def plot(self, *what: str, nrows: int | None = None, ncols: int | None = None, hspace=0.2, wspace=0.2,
-             X_SIZE=5.5, Y_SIZE=4.5, add_figure_labels=False, figure_labels_font_size=17, fig_labels_offset=0,
-             transparent=True, dpi=300, filepath=None, **kwargs):
+    def plot(
+        self,
+        *what: str,
+        nrows: int | None = None,
+        ncols: int | None = None,
+        hspace=0.2,
+        wspace=0.2,
+        X_SIZE=5.5,
+        Y_SIZE=4.5,
+        add_figure_labels=False,
+        figure_labels_font_size=17,
+        fig_labels_offset=0,
+        transparent=True,
+        dpi=300,
+        filepath=None,
+        **kwargs,
+    ):
 
         n = len(what)
         if n == 0:
@@ -657,39 +894,60 @@ class LPLModel(KineticModel):
         #     raise TypeError("There is no dataset assigned to the model")
 
         if nrows is None and ncols is None:
-            ncols = int(np.floor(n ** 0.5))
+            ncols = int(np.floor(n**0.5))
             nrows = int(np.ceil(n / ncols))
         elif nrows is not None and ncols is None:
             ncols = int(np.ceil(n / nrows))
         elif nrows is None and ncols is not None:
             nrows = int(np.ceil(n / ncols))
 
-        fig = plt.figure(figsize=kwargs.get('figsize', (X_SIZE * ncols, Y_SIZE * nrows)))
+        fig = plt.figure(figsize=kwargs.get("figsize", (X_SIZE * ncols, Y_SIZE * nrows)))
         outer_grid = gridspec.GridSpec(1, 1, figure=fig)
 
-        self._plot_gs(fig, outer_grid[0], what, nrows, ncols, hspace=hspace, wspace=wspace,
-                      add_figure_labels=add_figure_labels, figure_labels_font_size=figure_labels_font_size,
-                      fig_labels_offset=fig_labels_offset, **kwargs)
+        self._plot_gs(
+            fig,
+            outer_grid[0],
+            what,
+            nrows,
+            ncols,
+            hspace=hspace,
+            wspace=wspace,
+            add_figure_labels=add_figure_labels,
+            figure_labels_font_size=figure_labels_font_size,
+            fig_labels_offset=fig_labels_offset,
+            **kwargs,
+        )
 
         if filepath:
             ext = os.path.splitext(filepath)[1].lower()[1:]
-            plt.savefig(fname=filepath, format=ext, bbox_inches='tight', transparent=transparent, dpi=dpi)
+            plt.savefig(fname=filepath, format=ext, bbox_inches="tight", transparent=transparent, dpi=dpi)
         else:
             plt.show()
 
-    def _plot_gs(self, fig: plt.Figure, grid_spec: gridspec.GridSpec | gridspec.GridSpecFromSubplotSpec,
-                 what: tuple[str], nrows: int, ncols: int, hspace=0.2, wspace=0.2, add_figure_labels=False,
-                 figure_labels_font_size=17, fig_labels_offset=0, **kwargs):
+    def _plot_gs(
+        self,
+        fig: plt.Figure,
+        grid_spec: gridspec.GridSpec | gridspec.GridSpecFromSubplotSpec,
+        what: tuple[str],
+        nrows: int,
+        ncols: int,
+        hspace=0.2,
+        wspace=0.2,
+        add_figure_labels=False,
+        figure_labels_font_size=17,
+        fig_labels_offset=0,
+        **kwargs,
+    ):
 
         inner_grid = gridspec.GridSpecFromSubplotSpec(nrows, ncols, wspace=wspace, hspace=hspace, subplot_spec=grid_spec)
 
         def update_kwargs(prefix: str, kws: dict):
             for key, value in kws.copy().items():
                 if key.startswith(prefix.lower()):
-                    _key = key[len(prefix) + 1:]
+                    _key = key[len(prefix) + 1 :]
                     kws[_key] = value
 
-        f_labels = list('abcdefghijklmnopqrstuvwxyz')
+        f_labels = list("abcdefghijklmnopqrstuvwxyz")
         f_labels += [s + s for s in f_labels]
         cmap = plt.cm.jet
 
@@ -698,7 +956,7 @@ class LPLModel(KineticModel):
                 break
 
             ax_res = None
-            if p.lower() == 'decay-curve-r':
+            if p.lower() == "decay-curve-r":
                 ii_grid = gridspec.GridSpecFromSubplotSpec(2, 1, subplot_spec=ig, hspace=0.1, height_ratios=(3, 1))
                 ax = fig.add_subplot(ii_grid[0])  # ax is necessary for potential figure label
                 ax_res = fig.add_subplot(ii_grid[1], sharex=ax)
@@ -720,8 +978,8 @@ class LPLModel(KineticModel):
                     x = self.t_lpl
                     y_fit = self.matrix_opt[:, 0] if self.matrix_opt.ndim > 1 else self.matrix_opt
 
-                    T_x_axis = kws.pop('T_x_axis', False)
-                    lin_x = kws.pop('lin_x', False)
+                    T_x_axis = kws.pop("T_x_axis", False)
+                    lin_x = kws.pop("lin_x", False)
 
                     if T_x_axis:
                         # if True, the x-axis is the temperature instead of time
@@ -730,34 +988,34 @@ class LPLModel(KineticModel):
                         x = self.temp_fun(self.t_lpl)
                         assert np.abs(np.diff(x)).min() > 0, "Temperature values must be changing"
 
-                    ax.plot(x, y_fit, label='Fit', color='r', lw=1, ls='--')
+                    ax.plot(x, y_fit, label="Fit", color="r", lw=1, ls="--")
 
-                    if kws.pop('show_data', True):
+                    if kws.pop("show_data", True):
                         single_dim = self.dataset.matrix_fac.shape[1] == 1
                         y_data = self.dataset.matrix_fac[:, 0] if single_dim else self.dataset.matrix_fac.sum(axis=1)
-                        ax.plot(x, y_data, ls='-', label='Data', color='k', lw=1)
+                        ax.plot(x, y_data, ls="-", label="Data", color="k", lw=1)
 
-                    if kws.pop('show_trap_integral', False):
+                    if kws.pop("show_trap_integral", False):
                         ax_t = ax.twinx()
                         pair = self.pair_conc[:, 0] if self.pair_conc.ndim > 1 else self.pair_conc
-                        ax_t.plot(x, pair, ls='--', color='C1')
-                        ax_t.set_yscale('log')
-                        ax_t.set_ylabel(r'$\int\rho\,dE$ (dashed)')
+                        ax_t.plot(x, pair, ls="--", color="C1")
+                        ax_t.set_yscale("log")
+                        ax_t.set_ylabel(r"$\int\rho\,dE$ (dashed)")
 
                     if T_x_axis:
-                        ax.set_xscale('linear')
-                        ax.set_yscale('linear')
-                        x_label = 'Temperature (K)'
+                        ax.set_xscale("linear")
+                        ax.set_yscale("linear")
+                        x_label = "Temperature (K)"
                     else:
-                        ax.set_xscale('log')
-                        ax.set_yscale('log')
-                        x_label = 'Time (s)'
+                        ax.set_xscale("log")
+                        ax.set_yscale("log")
+                        x_label = "Time (s)"
 
                     if lin_x:
-                        ax.set_xscale('linear')
+                        ax.set_xscale("linear")
 
-                    ax.set_ylabel(r'$n_{CT*}$')
-                    ax.set_title(kws.pop('title', 'Recombination (LPL)'))
+                    ax.set_ylabel(r"$n_{CT*}$")
+                    ax.set_title(kws.pop("title", "Recombination (LPL)"))
                     ax.legend(frameon=False)
 
                     if ax_res is None:
@@ -765,70 +1023,70 @@ class LPLModel(KineticModel):
                     else:
                         res = self.weighted_residuals()
                         res = res[:, 0] if res.shape[1] == 1 else res.sum(axis=1)
-                        ax_res.axhline(0, ls='--', color='black', lw=0.5)
-                        ax_res.plot(x, res, lw=1, color='black')
-                        ax_res.set_ylim(*kws.pop('y_lim_residuals', (None, None)))
-                        ax_res.set_ylabel('res.')
+                        ax_res.axhline(0, ls="--", color="black", lw=0.5)
+                        ax_res.plot(x, res, lw=1, color="black")
+                        ax_res.set_ylim(*kws.pop("y_lim_residuals", (None, None)))
+                        ax_res.set_ylabel("res.")
                         ax_res.set_xlabel(x_label)
                         ax.tick_params(labelbottom=False)
 
                 case "dist-acum-e" | "dist-acum-r" | "dist-decay-e" | "dist-decay-r":
                     self._require_simulation()
                     update_kwargs(p.lower(), kws)
-                    lin_x = kws.pop('lin_x', False)
+                    lin_x = kws.pop("lin_x", False)
 
-                    dim: Literal['E', 'r'] = 'r' if p.lower().endswith('-r') else 'E'
-                    is_acum = 'acum' in p.lower()
+                    dim: Literal["E", "r"] = "r" if p.lower().endswith("-r") else "E"
+                    is_acum = "acum" in p.lower()
                     times = self.t_acum if is_acum else self.t_lpl
                     sol = self.accum_phase_solution if is_acum else self.lpl_phase_solution
-                    step = kws.pop('step', 5)
+                    step = kws.pop("step", 5)
                     idxs = np.arange(0, len(times), step)
                     norm = Normalize(times[0], times[-1]) if is_acum or lin_x else LogNorm(times[0], times[-1])
-                    is_2d = self._is_2d_trap_grid(sol[n:, 0])
+                    is_2d = getattr(self, "manifold", None) is None and self._is_2d_trap_grid(sol[n:, 0])
 
                     x, _, rho0_m = self.get_trap_marginal(sol[n:, 0], dim)
                     for j in idxs:
                         _, rho_m, _ = self.get_trap_marginal(sol[n:, j], dim)
                         ax.plot(x, rho_m, color=cmap(norm(times[j])), lw=1)
-                    ax.plot(x, rho0_m, color='black', lw=1, ls='--')
+                    ax.plot(x, rho0_m, color="black", lw=1, ls="--")
 
-                    phase = 'Charging' if is_acum else 'Recombination'
-                    if getattr(self, 'iso_rate_axis', False) and dim == 'E':
-                        ax.set_xlabel(r'$\log_{10} k$ [s$^{-1}$]')
-                        ax.set_ylabel(r'$N(k)$')
-                        expr = r'N(k,t)'
-                    elif dim == 'E':
-                        ax.set_xlabel('E [eV]')
-                        ax.set_ylabel(r'$\int\rho(r,E)\,dr$' if is_2d else r'$\rho(E)$')
-                        expr = r'\int\rho(r,E,t)\,dr' if is_2d else r'\rho(E,t)'
+                    phase = "Charging" if is_acum else "Recombination"
+                    if getattr(self, "iso_rate_axis", False) and dim == "E":
+                        ax.set_xlabel(r"$\log_{10} k$ [s$^{-1}$]")
+                        ax.set_ylabel(r"$N(k)$")
+                        expr = r"N(k,t)"
+                    elif dim == "E":
+                        ax.set_xlabel("E [eV]")
+                        ax.set_ylabel(r"$\int\rho(r,E)\,dr$" if is_2d else r"$\rho(E)$")
+                        expr = r"\int\rho(r,E,t)\,dr" if is_2d else r"\rho(E,t)"
                     else:
-                        ax.set_xlabel('r (nm)')
-                        ax.set_ylabel(r'$\int\rho(r,E)\,dE$')
-                        expr = r'\int\rho(r,E,t)\,dE'
-                    ax.set_title(kws.pop('title', rf'{phase}: ${expr}$'))
-                    cbar_label = 'Time (s)'
+                        ax.set_xlabel("r (nm)")
+                        ax.set_ylabel(r"$\int\rho(r,E)\,dE$" if is_2d else r"$\rho(r)$")
+                        expr = r"\int\rho(r,E,t)\,dE" if is_2d else r"\rho(r,t)"
+                    ax.set_title(kws.pop("title", rf"{phase}: ${expr}$"))
+                    cbar_label = "Time (s)"
                     fig.colorbar(plt.cm.ScalarMappable(cmap=cmap, norm=norm), ax=ax, label=cbar_label)
 
                 case "dist-decay-2d" | "dist-acum-2d":
                     self._require_simulation()
                     update_kwargs(p.lower(), kws)
 
-                    is_acum = 'acum' in p.lower()
+                    is_acum = "acum" in p.lower()
                     times = self.t_acum if is_acum else self.t_lpl
                     sol = self.accum_phase_solution if is_acum else self.lpl_phase_solution
                     if not self._is_2d_trap_grid(sol[n:, 0]):
                         raise ValueError("2D trap heatmap requires a 2D (r, E) trap grid.")
 
-                    t_plot = kws.pop('t_2D', None)
+                    t_plot = kws.pop("t_2D", None)
                     j = int(np.argmin(np.abs(times - t_plot))) if t_plot is not None else -1
                     if self.rs is None or self.Es is None:
                         self.get_rho_0_2D()
 
                     rho = sol[n:, j].reshape(self.n_r, self.n_E)
-                    cmap_hm = kws.pop('cmap', plt.cm.viridis)
-                    use_log = kws.pop('log', False)
-                    vmin = kws.pop('vmin', None)
-                    vmax = kws.pop('vmax', None)
+                    cmap_hm = kws.pop("cmap", plt.cm.viridis)
+                    use_log = kws.pop("log", False)
+                    vmin = kws.pop("vmin", None)
+                    vmax = kws.pop("vmax", None)
                     if use_log:
                         pos = rho[rho > 0]
                         if vmin is None:
@@ -839,12 +1097,12 @@ class LPLModel(KineticModel):
                     else:
                         norm_hm = Normalize(vmin=vmin, vmax=vmax)
 
-                    mesh = ax.pcolormesh(self.Es, self.rs, rho, shading='auto', cmap=cmap_hm, norm=norm_hm)
-                    ax.set_xlabel('E (eV)')
-                    ax.set_ylabel('r (nm)')
-                    phase = 'Charging' if is_acum else 'Recombination'
-                    ax.set_title(kws.pop('title', rf'{phase}: $\rho(r,E)$ at $t={times[j]:.3g}$ s'))
-                    fig.colorbar(mesh, ax=ax, label=r'$\rho(r,E)$')
+                    mesh = ax.pcolormesh(self.Es, self.rs, rho, shading="auto", cmap=cmap_hm, norm=norm_hm)
+                    ax.set_xlabel("E (eV)")
+                    ax.set_ylabel("r (nm)")
+                    phase = "Charging" if is_acum else "Recombination"
+                    ax.set_title(kws.pop("title", rf"{phase}: $\rho(r,E)$ at $t={times[j]:.3g}$ s"))
+                    fig.colorbar(mesh, ax=ax, label=r"$\rho(r,E)$")
 
                 case "empty":
                     ax.set_axis_off()
@@ -854,27 +1112,33 @@ class LPLModel(KineticModel):
                     raise ValueError(f"Plot {p} is not defined.")
 
             if add_figure_labels:
-                ax.text(-0.05, 1.05, f_labels[i + fig_labels_offset], color='black', transform=ax.transAxes,
-                        fontstyle='normal', fontweight='bold', fontsize=figure_labels_font_size)
-
+                ax.text(
+                    -0.05,
+                    1.05,
+                    f_labels[i + fig_labels_offset],
+                    color="black",
+                    transform=ax.transAxes,
+                    fontstyle="normal",
+                    fontweight="bold",
+                    fontsize=figure_labels_font_size,
+                )
 
     def residuals(self, params: Parameters):
         self.simulate(params)
         return self.weighted_residuals()
 
     def fit(self):
-        self.minimizer = Minimizer(self.residuals, self.params, nan_policy='omit')
-        
+        self.minimizer = Minimizer(self.residuals, self.params, nan_policy="omit")
+
         self.fit_result = self.minimizer.minimize(method=self.fit_algorithm, **self.fitter_kwds)  # minimize the residuals
         self.params = self.fit_result.params
-
 
 
 class LPLModelSimple1D(LPLModel):
     """
 
     No excited state, just traps and quantum yield of charge separation.
-    No charge capacity, 1D both manifolds r or E or 2D (r and E)
+    rho_0 is the trap capacity. 1D manifolds r or E, or both as separate manifolds.
 
     Attributes
     ----------
@@ -887,7 +1151,12 @@ class LPLModelSimple1D(LPLModel):
     just thermal decay:
 
     accumulation phase:
-        rho_i(t) = -k_i * rho_i(t) + phi_CS * I(t)
+        rho_i(t) = -k_i * rho_i(t) + k_sep * a_i(Q, T) * max(rho_0_i - rho_i, 0)
+
+    rho_0_i is the capacity of bin i. Q = int rho dE is the stored charge.
+    The filling front E_F(Q) starts at the shallowest traps that can hold charge at the charging temperature and moves deeper as Q grows:
+        a_i = exp(-xi_sep * E_i / k_B T) / (1 + exp((E_i - E_F) / k_B T))
+    xi_sep = 0 leaves only the dose-dependent front. xi_sep > 0 further suppresses deep traps at low T.
 
     recombination phase:
         I(t) = 0
@@ -902,8 +1171,8 @@ class LPLModelSimple1D(LPLModel):
     addition of separate distance-only dependent trap-distribution
 
     accumulation phase:
-        rho_i(t) = -k_T_i * rho_i(t) + phi_CS * I(t)
-        ksi_i(t) = -k_r_i * ksi_i(t) + phi_CS * I(t)
+        rho_i(t) = -k_T_i * rho_i(t) + k_sep * a_i(Q, T) * max(rho_0_i - rho_i, 0)
+        ksi_i(t) = -k_r_i * ksi_i(t) + k_sep * max(rho_0_i - ksi_i, 0)
 
     ki(r) = s0 * exp(-2 beta_i r)
 
@@ -917,94 +1186,365 @@ class LPLModelSimple1D(LPLModel):
     name = "LPL model with no excited state, just traps"
 
     def __init__(self, dataset: Dataset | None = None, n_species: int = 1, set_model: bool = False):
+        self.manifold: Literal["E", "r", "Er"] = "E"
         super().__init__(dataset, n_species, set_model)
 
-        self.manifold: Literal['E', 'r', 'Er'] = 'E'
-
     def init_params(self) -> Parameters:
-        params = super(LPLModel, self).init_params()
+        # params = super().init_params()
+        params = Parameters()
 
-        if self.manifold == 'E' or self.manifold == 'Er':
-            self._add_distribution_params(params, 'E')
+        if "E" in self.manifold:
+            self._add_distribution_params(params, "E")
 
-        if self.manifold == 'r' or self.manifold == 'Er':
-            self._add_distribution_params(params, 'r')
+        if "r" in self.manifold:
+            self._add_distribution_params(params, "r")
 
-        params.add('log_s0', value=13, min=5, max=20, vary=False)
+        params.add("log_s0", value=13, min=5, max=20, vary=False)
+        params.add("beta", value=1, min=0, max=np.inf, vary=False)  # for Miller-Abraham rate constant
+
         # quantum yield of charge separation
-        params.add('phi_CS', value=1e5, min=0, max=1e10, vary=True)
+        params.add("phi_CS", value=0.1, min=0, max=1, vary=True)
+        params.add("log_amp_LPL", value=5, min=-20, max=20, vary=True)
+
+        # filling rate into vacant traps; scaled by the illumination relative to the default 2 mW, 365 nm
+        params.add("k_sep_0", value=1.0, min=0, max=1e6, vary=True)
+
+        # trap filling ~ exp(-xi_sep E / k_B T); xi_sep = 0 leaves the dose-dependent front
+        if "E" in self.manifold:
+            params.add("xi_sep", value=0, min=0, max=np.inf, vary=False)
 
         return params
 
     @property
     def n_ode_states(self) -> int:
         """Number of ODE state variables (species + trap bins)."""
-        return 1 + self.n_E + self.n_r
+        n_states = 0
+        if "E" in self.manifold:
+            n_states += self.n_E
+        if "r" in self.manifold:
+            n_states += self.n_r
+        return 1 + n_states
+
+    def _scratch(self, name: str, shape: tuple[int, ...]) -> np.ndarray:
+        buf = self.__dict__.get(name)
+        if buf is None or buf.shape != shape:
+            buf = np.empty(shape, dtype=np.float64)
+            setattr(self, name, buf)
+        return buf
+
+    def _temp_array(self, t: np.ndarray) -> np.ndarray:
+        T = np.asarray(self.temp_fun(t), dtype=np.float64)
+        if T.ndim == 0:
+            return np.full(t.shape, T.item())
+        return T
+
+    def _prepare_simple1d(self, params: Parameters) -> None:
+        """Cache trap axes and weights; rebuild empty-trap densities for the current parameters."""
+        key = (self.manifold, self.n_E, self.n_r, self.E_min, self.E_max, self.r_min, self.r_max)
+        if self.__dict__.get("_s1d_key") != key:
+            if "E" in self.manifold:
+                self.Es = np.linspace(self.E_min, self.E_max, self.n_E)
+                self._wE = self.trapezoid_weights(self.Es)
+            if "r" in self.manifold:
+                self.rs = np.linspace(self.r_min, self.r_max, self.n_r)
+                self._wr = self.trapezoid_weights(self.rs)
+            self._s1d_key = key
+
+        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c)
+        self._s0 = 10 ** params["log_s0"].value
+        self._beta = params["beta"].value
+        self._phi_CS = params["phi_CS"].value
+        I_ref = 2.0e-3 * 365e-9 / (sc.h * sc.c)
+        self._fill_pref = self._phi_CS * params["k_sep_0"].value * (self.I0 / I_ref)
+        if "E" in self.manifold:
+            self._rho0_E = self._distribution(params, "E", self.Es)
+            # Boltzmann filling: low T populates shallow traps; high T approaches rho_0
+            self._fill_E = self.arrhenius(params["xi_sep"].value * self.Es, self._T_iso)
+            self._k_E = self._s0 * np.exp(-self.Es / (KB_EV * self._T_iso))
+        if "r" in self.manifold:
+            self._rho0_r = self._distribution(params, "r", self.rs)
+            self._k_r = self._s0 * np.exp(-2.0 * self._beta * self.rs)
+
+    def _trap_rho0(self) -> np.ndarray:
+        n_traps = self.n_ode_states - 1
+        if self.initial_state is None:
+            rho = self._scratch("_rho_zero", (n_traps,))
+            rho.fill(0.0)
+            return rho
+        return np.asarray(self.initial_state[1 : 1 + n_traps], dtype=np.float64)
+
+    def _fill_isothermal(self, rho0: np.ndarray, times: np.ndarray, sol: np.ndarray, charge: bool) -> None:
+        flux = sol[0]
+        offset = 1
+        add_flux = False
+        if "E" in self.manifold:
+            rho_E = rho0[: self.n_E]
+            out_E = sol[offset : offset + self.n_E]
+            if charge:
+                _charge_dose_E_nb(
+                    rho_E, self._rho0_E, self._k_E, self.Es, self._fill_E, times, self._wE,
+                    self._fill_pref, self._T_iso, self._s0, out_E, flux, add_flux,
+                )
+            else:
+                _iso_decay_nb(rho_E, self._k_E, times, self._wE, out_E, flux, add_flux)
+            offset += self.n_E
+            add_flux = True
+        if "r" in self.manifold:
+            rho_r = rho0[offset - 1 :]
+            out_r = sol[offset : offset + self.n_r]
+            if charge:
+                _charge_capacity_nb(rho_r, self._rho0_r, self._k_r, times, self._wr, self._fill_pref, out_r, flux, add_flux)
+            else:
+                _iso_decay_nb(rho_r, self._k_r, times, self._wr, out_r, flux, add_flux)
+
+    def isothermal_solution(self, u0: np.ndarray, times: np.ndarray, T: float, params: Parameters, irradiation: bool = True) -> np.ndarray:
+        self._T_iso = float(T)
+        self._prepare_simple1d(params)
+        times = np.asarray(times, dtype=np.float64)
+        rho0 = np.asarray(u0[1:], dtype=np.float64)
+        sol = np.empty((self.n_ode_states, times.size), dtype=np.float64)
+        self._fill_isothermal(rho0, times, sol, irradiation)
+        return sol
+
+    def TL_solution_decay(self, u0: np.ndarray, params: Parameters) -> np.ndarray:
+        t_lpl = np.asarray(self.t_lpl, dtype=np.float64)
+        self._T_iso = float(self._temp_array(t_lpl[:1])[0])
+        self._prepare_simple1d(params)
+        rho0 = np.asarray(u0[1:], dtype=np.float64)
+        sol = np.empty((self.n_ode_states, t_lpl.size), dtype=np.float64)
+        self._fill_tl(rho0, t_lpl, sol)
+        return sol
+
+    def _fill_tl(self, rho0: np.ndarray, t_lpl: np.ndarray, sol: np.ndarray) -> None:
+        t_mid = self._scratch("_t_mid", t_lpl.shape)
+        t_mid[0] = 0.5 * t_lpl[0]
+        t_mid[1:] = 0.5 * (t_lpl[1:] + t_lpl[:-1])
+        T_mid = self._temp_array(t_mid)
+        flux = sol[0]
+        offset = 1
+        add_flux = False
+        if "E" in self.manifold:
+            rho_E = self._scratch("_rho_E_tl", (self.n_E,))
+            rho_E[:] = rho0[: self.n_E]
+            _tl_decay_E_nb(rho_E, self.Es, self._s0, t_lpl, T_mid, self._wE, sol[offset : offset + self.n_E], flux, add_flux)
+            offset += self.n_E
+            add_flux = True
+        if "r" in self.manifold:
+            # tunneling rate is temperature independent
+            _iso_decay_nb(rho0[offset - 1 :], self._k_r, t_lpl, self._wr, sol[offset : offset + self.n_r], flux, add_flux)
 
     def simulate(self, params: Parameters | None = None, times: np.ndarray | None = None) -> np.ndarray:
-
         params = self.params if params is None else params
 
-        assert self.temp_fun is not None, "Temperature function is not provided"
+        self.t_lpl = self.dataset.times if self.dataset is not None else times
+        t_lpl = np.asarray(self.t_lpl, dtype=np.float64)
+        self.t_lpl = t_lpl
+        T_lpl = self._temp_array(t_lpl)
+        self._T_iso = float(T_lpl[0])
+        self._prepare_simple1d(params)
 
-        # if exposure_time_s is 0 or None, accumulation phase is skipped
-
-        if self.initial_state is None:
-            u0 = np.zeros(self.n_ode_states)
-        else:
-            u0 = self.initial_state
-
-        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c) # light intensity in photons / s
-
+        rho0 = self._trap_rho0()
         do_acc = self.exposure_time_s is not None and self.exposure_time_s > 0
 
-        self.t_lpl = self.dataset.times if self.dataset is not None else times
-        if self.t_lpl is None:
-            raise ValueError("times are not provided")
-
-
-        # for this simple model, use analytical solution only
-        # check if we have isothermal or non-isothermal charging
-        isothermal_acc = np.all(np.abs(self.temp_fun(self.t_lpl) - self.temp_fun(self.t_lpl[0])) < 1e-6)
-   
-        log_s0, beta = params['log_s0'].value, params['beta'].value
-        s0 = 10 ** log_s0
-
         if do_acc:
-            self.t_acum = np.linspace(0, self.exposure_time_s, 100)
-            if self.manifold == 'E':
-                # assume isothermal charging
-                rho_0 = self.get_rho_0_1D(params, 'E')
-                ki = self.arrhenius_rate(self.Es, self.temp_fun(self.t_lpl[0]), s0)
-                dist, c = u0[1:], rho_0 * self.I0 / ki
-            elif self.manifold == 'r':
-                rho_0 = self.get_rho_0_1D(params, 'r')
-                ki = self.tunneling_rate(self.rs, beta, s0)
-                dist, c = u0[1:], rho_0 * self.I0 / ki
-            elif self.manifold == 'Er':
-                rho_0_r, rho_0_E = self.get_rho_0_2D(params)
-                rho_0 = rho_0_r[:, None] * rho_0_E[None, :]
-                ki = self.miller_abraham_rate(self.rs[:, None], self.Es[None, :], self.temp_fun(self.t_lpl[0]), beta, s0)
-                dist, c = u0[1:], rho_0 * self.I0 / ki
-                dist = dist.reshape(self.n_r, self.n_E)
-                
-            self.accum_phase_solution = (c + (dist - c) * np.exp(-ki * self.t_acum)).ravel()
+            if self.__dict__.get("_acc_exposure") != self.exposure_time_s:
+                self.t_acum = np.linspace(0.0, self.exposure_time_s, 100)
+                self._acc_exposure = self.exposure_time_s
+            acc = np.empty((self.n_ode_states, self.t_acum.size), dtype=np.float64)
+            self._fill_isothermal(rho0, self.t_acum, acc, True)
+            self.accum_phase_solution = acc
+            rho0 = np.ascontiguousarray(acc[1:, -1])
+        else:
+            self.accum_phase_solution = None
 
-        u0 = self.accum_phase_solution if do_acc else u0
-
-        if isothermal_acc:
-            pass
-
-        self.dec_phase_solution = self.accum_phase_solution * np.exp(-ki * self.t_lpl)
-
-        self.lpl_phase_solution = dec_solution
+        dec = np.empty((self.n_ode_states, t_lpl.size), dtype=np.float64)
+        if np.ptp(T_lpl) < 1e-6:
+            self._fill_isothermal(rho0, t_lpl, dec, False)
+        else:
+            self._fill_tl(rho0, t_lpl, dec)
+        self.lpl_phase_solution = dec
 
         if self.post_simulate_callback is not None:
             self.post_simulate_callback(self)
 
         self.process_solution(params)
 
+    def process_solution(self, params: Parameters | None = None):
+        params = self.params if params is None else params
+        sol = self.lpl_phase_solution
 
+        pair = np.empty(sol.shape[1], dtype=np.float64)
+        if self.manifold == "E":
+            pair[:] = self._wE @ sol[1:]
+        elif self.manifold == "r":
+            pair[:] = self._wr @ sol[1:]
+        else:
+            pair[:] = self._wE @ sol[1 : 1 + self.n_E]
+            pair += self._wr @ sol[1 + self.n_E :]
+        self.pair_conc = pair[:, None]
+
+        amp = 10 ** params["log_amp_LPL"].value
+        if self.PLQY_fun is None:
+            self.matrix_opt = amp * sol[0][:, None]
+        else:
+            PLQY = np.atleast_1d(self.PLQY_fun(self._temp_array(self.t_lpl)))[:, None]
+            self.matrix_opt = amp * sol[0][:, None] * PLQY
+
+
+class LPLModelSimple2D(LPLModel):
+    """
+
+    No excited state, just traps and quantum yield of charge separation.
+    No charge capacity, 2D both manifolds
+
+    Attributes
+    ----------
+
+    Methods
+    -------
+
+    ODE:
+
+    just thermal decay:
+
+    accumulation phase:
+        rho_ij(t) = -k_T_ij * rho_ij(t) + phi_CS * I(t) * rho_0_ij
+
+    recombination phase:
+        I(t) = 0
+
+    miller-abrahams rate:
+    k_T_ij(r, E, T) = s0 * exp(-2 beta_i r) * exp(-E_i / k_B T)
+
+    """
+
+    name = "LPL model with no excited state, just traps"
+
+    def init_params(self) -> Parameters:
+        params = Parameters()
+
+        self._add_distribution_params(params, "E")
+        self._add_distribution_params(params, "r")
+
+        params.add("log_s0", value=13, min=5, max=20, vary=False)
+        params.add("beta", value=1, min=0, max=np.inf, vary=False)  # for Miller-Abraham rate constant
+
+        # quantum yield of charge separation
+        params.add("phi_CS", value=0.1, min=0, max=1, vary=True)
+        params.add("log_amp_LPL", value=5, min=-20, max=20, vary=True)
+
+        return params
+
+    @property
+    def n_ode_states(self) -> int:
+        """Number of ODE state variables (species + trap bins)."""
+        return 1 + self.n_E * self.n_r
+
+    def _scratch(self, name: str, shape: tuple[int, ...]) -> np.ndarray:
+        buf = self.__dict__.get(name)
+        if buf is None or buf.shape != shape:
+            buf = np.empty(shape, dtype=np.float64)
+            setattr(self, name, buf)
+        return buf
+
+    def _temp_array(self, t: np.ndarray) -> np.ndarray:
+        T = np.asarray(self.temp_fun(t), dtype=np.float64)
+        if T.ndim == 0:
+            return np.full(t.shape, T.item())
+        return T
+
+    def _prepare_simple2d(self, params: Parameters) -> None:
+        """Cache the (r, E) grid and rebuild rates and the empty-trap density."""
+        key = (self.n_E, self.n_r, self.E_min, self.E_max, self.r_min, self.r_max)
+        if self.__dict__.get("_s2d_key") != key:
+            self.Es = np.linspace(self.E_min, self.E_max, self.n_E)
+            self.rs = np.linspace(self.r_min, self.r_max, self.n_r)
+            self._w2 = np.outer(self.trapezoid_weights(self.rs), self.trapezoid_weights(self.Es)).ravel()
+            self._s2d_key = key
+
+        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c)
+        s0 = 10 ** params["log_s0"].value
+        beta = params["beta"].value
+        rho_r = self._distribution(params, "r", self.rs)
+        rho_E = self._distribution(params, "E", self.Es)
+        # flatten (n_r, n_E) in C order, matching reshape(n_r, n_E) used by the plots
+        self._rho0 = (rho_r[:, None] * rho_E[None, :]).ravel()
+        self._gen = params["phi_CS"].value * self.I0 * self._rho0
+        self._k_tun = s0 * np.exp(-2.0 * beta * self.rs)
+        arr = np.exp(-self.Es / (KB_EV * self._T_iso))
+        self._k = (self._k_tun[:, None] * arr[None, :]).ravel()
+
+    def _trap_rho0(self) -> np.ndarray:
+        n_traps = self.n_E * self.n_r
+        if self.initial_state is None:
+            rho = self._scratch("_rho_zero", (n_traps,))
+            rho.fill(0.0)
+            return rho
+        return np.asarray(self.initial_state[1 : 1 + n_traps], dtype=np.float64)
+
+    def _fill_isothermal(self, rho0: np.ndarray, times: np.ndarray, sol: np.ndarray, charge: bool) -> None:
+        if charge:
+            _iso_charge_nb(rho0, self._k, self._gen, times, self._w2, sol[1:], sol[0], False)
+        else:
+            _iso_decay_nb(rho0, self._k, times, self._w2, sol[1:], sol[0], False)
+
+    def _fill_tl(self, rho0: np.ndarray, t_lpl: np.ndarray, sol: np.ndarray) -> None:
+        t_mid = self._scratch("_t_mid", t_lpl.shape)
+        t_mid[0] = 0.5 * t_lpl[0]
+        t_mid[1:] = 0.5 * (t_lpl[1:] + t_lpl[:-1])
+        rho = self._scratch("_rho_tl", rho0.shape)
+        rho[:] = rho0
+        _tl_decay_2d_nb(rho, self._k_tun, self.Es, t_lpl, self._temp_array(t_mid), self._w2, sol[1:], sol[0])
+
+    def simulate(self, params: Parameters | None = None, times: np.ndarray | None = None) -> np.ndarray:
+        params = self.params if params is None else params
+
+        self.t_lpl = self.dataset.times if self.dataset is not None else times
+        t_lpl = np.asarray(self.t_lpl, dtype=np.float64)
+        self.t_lpl = t_lpl
+        T_lpl = self._temp_array(t_lpl)
+        # charging is isothermal at the temperature where the recorded window starts
+        self._T_iso = float(T_lpl[0])
+        self._prepare_simple2d(params)
+
+        rho0 = self._trap_rho0()
+        do_acc = self.exposure_time_s is not None and self.exposure_time_s > 0
+
+        if do_acc:
+            if self.__dict__.get("_acc_exposure") != self.exposure_time_s:
+                self.t_acum = np.linspace(0.0, self.exposure_time_s, 100)
+                self._acc_exposure = self.exposure_time_s
+            acc = np.empty((self.n_ode_states, self.t_acum.size), dtype=np.float64)
+            self._fill_isothermal(rho0, self.t_acum, acc, True)
+            self.accum_phase_solution = acc
+            rho0 = np.ascontiguousarray(acc[1:, -1])
+        else:
+            self.accum_phase_solution = None
+
+        dec = np.empty((self.n_ode_states, t_lpl.size), dtype=np.float64)
+        if np.ptp(T_lpl) < 1e-6:
+            self._fill_isothermal(rho0, t_lpl, dec, False)
+        else:
+            self._fill_tl(rho0, t_lpl, dec)
+        self.lpl_phase_solution = dec
+
+        if self.post_simulate_callback is not None:
+            self.post_simulate_callback(self)
+
+        self.process_solution(params)
+
+    def process_solution(self, params: Parameters | None = None):
+        params = self.params if params is None else params
+        sol = self.lpl_phase_solution
+
+        self.pair_conc = (self._w2 @ sol[1:])[:, None]
+
+        amp = 10 ** params["log_amp_LPL"].value
+        if self.PLQY_fun is None:
+            self.matrix_opt = amp * sol[0][:, None]
+        else:
+            PLQY = np.atleast_1d(self.PLQY_fun(self._temp_array(self.t_lpl)))[:, None]
+            self.matrix_opt = amp * sol[0][:, None] * PLQY
 
 
 class LPLModelCT(LPLModel):
@@ -1020,16 +1560,14 @@ class LPLModelCT(LPLModel):
 
     name = "LPL model with single CT state 1D"
 
-
     def init_params(self) -> Parameters:
         params = super().init_params()
 
         # global amplitude for multi-experiment fit
-        params.add('log_amp_CT', value=-10, min=-30, max=30, vary=True) 
-        params.add('k_CT_rnr', value=1e7, min=0, max=1e10, vary=True)  
+        params.add("log_amp_CT", value=-10, min=-30, max=30, vary=True)
+        params.add("k_CT_rnr", value=1e7, min=0, max=1e10, vary=True)
 
         return params
-
 
     def build_saturable_rhs_jac(self, params: Parameters, T_fun: Callable, I_fun: Callable):
         """RHS and analytic Jacobian of the arrowhead system with a
@@ -1049,8 +1587,8 @@ class LPLModelCT(LPLModel):
             raise RuntimeError(f"trap distribution integrates to {N_tot}; peak is probably narrower than the E grid")
         w_E = self.trapezoid_weights(self.Es)
 
-        s0 = 10 ** params['log_s0'].value
-        k_rnr = params['k_CT_rnr'].value
+        s0 = 10 ** params["log_s0"].value
+        k_rnr = params["k_CT_rnr"].value
 
         def rhs(t, u):
             T = T_fun(t)
@@ -1083,8 +1621,7 @@ class LPLModelCT(LPLModel):
     def build_semianalytical_emitter(self, params: Parameters, T: float) -> EmitterSystem:
         # dn/dt = I - k_rnr n + R; mono-exponential decay of the CT state
         one = np.ones(1)
-        return EmitterSystem(M=np.array([[params['k_CT_rnr'].value]]), g=one, f=one, c=one,
-                             k_sep=self.capture_rates(params, T))
+        return EmitterSystem(M=np.array([[params["k_CT_rnr"].value]]), g=one, f=one, c=one, k_sep=self.capture_rates(params, T))
 
     def process_solution(self, params: Parameters | None = None):
         params = self.params if params is None else params
@@ -1093,7 +1630,7 @@ class LPLModelCT(LPLModel):
         self.pair_conc = np.trapezoid(self.lpl_phase_solution[1:, :], self.Es, axis=0)[:, None]
 
         # fill matrix_opt
-        amp = 10 ** params['log_amp_CT'].value
+        amp = 10 ** params["log_amp_CT"].value
         PLQY = 1
         if self.PLQY_fun is not None and self.temp_fun is not None:
             Ts = self.temp_fun(self.dataset.times)
@@ -1123,11 +1660,11 @@ class LPLModelCT2D(LPLModel):
     def init_params(self) -> Parameters:
         # trap-depth params, log_s0, beta from LPLModel; separable (r, E) distribution
         params = super().init_params()
-        self._add_distribution_params(params, 'r')
-        params['beta'].vary = True
+        self._add_distribution_params(params, "r")
+        params["beta"].vary = True
 
-        params.add('log_amp_CT', value=-10, min=-30, max=30, vary=True)
-        params.add('k_CT_rnr', value=1e7, min=0, max=1e10, vary=True)
+        params.add("log_amp_CT", value=-10, min=-30, max=30, vary=True)
+        params.add("k_CT_rnr", value=1e7, min=0, max=1e10, vary=True)
 
         return params
 
@@ -1154,9 +1691,9 @@ class LPLModelCT2D(LPLModel):
         if not np.isfinite(N_tot) or N_tot <= 0:
             raise RuntimeError(f"trap distribution integrates to {N_tot}; peak is probably narrower than the (r, E) grid")
 
-        s0 = 10 ** params['log_s0'].value
-        beta = params['beta'].value
-        k_rnr = params['k_CT_rnr'].value
+        s0 = 10 ** params["log_s0"].value
+        beta = params["beta"].value
+        k_rnr = params["k_CT_rnr"].value
 
         def rhs(t, u):
             T = T_fun(t)
@@ -1192,7 +1729,7 @@ class LPLModelCT2D(LPLModel):
         # dn/dt = I - k_rnr n + R; mono-exponential decay of the CT state
         one = np.ones(1)
         k_sep = np.broadcast_to(self.capture_rates(params, T), (self.n_r, self.n_E)).ravel()
-        return EmitterSystem(M=np.array([[params['k_CT_rnr'].value]]), g=one, f=one, c=one, k_sep=k_sep)
+        return EmitterSystem(M=np.array([[params["k_CT_rnr"].value]]), g=one, f=one, c=one, k_sep=k_sep)
 
     def semianalytical_traps(self, params: Parameters) -> tuple[np.ndarray, np.ndarray]:
         rho_0_r, rho_0_E = self.get_rho_0_2D(params)
@@ -1200,9 +1737,9 @@ class LPLModelCT2D(LPLModel):
 
     def trap_release_rates(self, params: Parameters, T: float | np.ndarray) -> np.ndarray:
         # Miller–Abrahams k(r, E, T) = s0 exp(-2 β r) exp(-E / k_B T), flattened r-major like the ODE states
-        tunneling = 10 ** params['log_s0'].value * np.exp(-2 * params['beta'].value * self.rs)  # (n_r,)
-        thermal = self.arrhenius(self.Es, T)                                                    # (..., n_E)
-        k = tunneling[:, None] * thermal[..., None, :]                                         # (..., n_r, n_E)
+        tunneling = 10 ** params["log_s0"].value * np.exp(-2 * params["beta"].value * self.rs)  # (n_r,)
+        thermal = self.arrhenius(self.Es, T)  # (..., n_E)
+        k = tunneling[:, None] * thermal[..., None, :]  # (..., n_r, n_E)
         return k.reshape(*thermal.shape[:-1], -1)
 
     def process_solution(self, params: Parameters | None = None):
@@ -1213,13 +1750,13 @@ class LPLModelCT2D(LPLModel):
         rho = self.lpl_phase_solution[1:, :].reshape(self.n_r, self.n_E, -1)
         self.pair_conc = np.sum(w[..., None] * rho, axis=(0, 1))[:, None]
 
-        amp = 10 ** params['log_amp_CT'].value
+        amp = 10 ** params["log_amp_CT"].value
         PLQY = 1
         if self.PLQY_fun is not None and self.temp_fun is not None:
             Ts = self.temp_fun(self.dataset.times)
             PLQY = np.atleast_1d(self.PLQY_fun(Ts))[:, None]  # column, else (n,1)*(n,) broadcasts to (n,n)
             # print("working here", PLQY)
-            
+
         self.matrix_opt = amp * exc_state * PLQY
 
 
@@ -1260,8 +1797,8 @@ class LPLModelCTiso2D(LPLModelCT2D):
         cap = self.trapezoid_weights_2D(self.rs, self.Es) * rho_0
         N_tot = float(cap.sum())
 
-        s0 = 10 ** params['log_s0'].value
-        beta = params['beta'].value
+        s0 = 10 ** params["log_s0"].value
+        beta = params["beta"].value
         k = np.maximum(
             self.miller_abraham_rate(self.rs[:, None], self.Es[None, :], T, beta, s0),
             1e-300,
@@ -1288,7 +1825,7 @@ class LPLModelCTiso2D(LPLModelCT2D):
         np.add.at(k_sep_wsum, bin_idx, cap_flat * k_sep_flat)
 
         ks = np.sqrt(edges[:-1] * edges[1:])
-        k_seps = np.full(n_k, params['k_sep_0'].value)
+        k_seps = np.full(n_k, params["k_sep_0"].value)
         occupied = N0 > 0
         ks[occupied] = k_wsum[occupied] / N0[occupied]
         k_seps[occupied] = k_sep_wsum[occupied] / N0[occupied]
@@ -1320,7 +1857,7 @@ class LPLModelCTiso2D(LPLModelCT2D):
 
         NK = self.n_k
         idx = np.arange(1, NK + 1)
-        k_rnr = params['k_CT_rnr'].value
+        k_rnr = params["k_CT_rnr"].value
 
         def rhs(t, u):
             nS, N = u[0], u[1:]
@@ -1351,9 +1888,8 @@ class LPLModelCTiso2D(LPLModelCT2D):
 
         exc_state = self.lpl_phase_solution[0, :][:, None]
         self.pair_conc = np.sum(self.lpl_phase_solution[1:, :], axis=0)[:, None]
-        amp = 10 ** params['log_amp_CT'].value
+        amp = 10 ** params["log_amp_CT"].value
         self.matrix_opt = amp * exc_state
-
 
 
 class LPLModelST(LPLModel):
@@ -1369,20 +1905,18 @@ class LPLModelST(LPLModel):
 
     name = "LPL model with singlet and triplet states"
 
-
     def init_params(self) -> Parameters:
         params = super().init_params()
 
         # global amplitude for multi-experiment fit
-        params.add('amp_S', value=1, min=0, max=np.inf, vary=True)
-        params.add('amp_T', value=1, min=0, max=np.inf, vary=True)
-        params.add('k_S_rnr', value=1e5, min=0, max=1e10, vary=True) 
-        params.add('k_T_rnr', value=1, min=0, max=1e10, vary=True)  
-        params.add('k_isc', value=1e2, min=0, max=1e10, vary=True) 
-        params.add('k_risc', value=0, min=0, max=1e10, vary=True) 
+        params.add("amp_S", value=1, min=0, max=np.inf, vary=True)
+        params.add("amp_T", value=1, min=0, max=np.inf, vary=True)
+        params.add("k_S_rnr", value=1e5, min=0, max=1e10, vary=True)
+        params.add("k_T_rnr", value=1, min=0, max=1e10, vary=True)
+        params.add("k_isc", value=1e2, min=0, max=1e10, vary=True)
+        params.add("k_risc", value=0, min=0, max=1e10, vary=True)
 
         return params
-
 
     def build_saturable_rhs_jac(self, params: Parameters, T_fun: Callable, I_fun: Callable):
         """RHS and analytic Jacobian of the arrowhead system with a
@@ -1403,11 +1937,11 @@ class LPLModelST(LPLModel):
             raise RuntimeError(f"trap distribution integrates to {N_tot}; peak is probably narrower than the E grid")
         w_E = self.trapezoid_weights(self.Es)
 
-        s0 = 10 ** params['log_s0'].value
-        k_S_rnr = params['k_S_rnr'].value
-        k_T_rnr = params['k_T_rnr'].value
-        k_isc = params['k_isc'].value
-        k_risc = params['k_risc'].value
+        s0 = 10 ** params["log_s0"].value
+        k_S_rnr = params["k_S_rnr"].value
+        k_T_rnr = params["k_T_rnr"].value
+        k_isc = params["k_isc"].value
+        k_risc = params["k_risc"].value
         fS = 1 / 4
         fT = 3 / 4
 
@@ -1420,8 +1954,8 @@ class LPLModelST(LPLModel):
             CS = k_sep * nS * q
             CR = kE * rho
             rec_sum = (w_E * CR).sum()
-            dnS = I_fun(t) - (k_S_rnr + k_isc) * nS - np.sum(w_E * CS) + fS * rec_sum + k_risc * nT 
-            dnT =  k_isc * nS - (k_T_rnr + k_risc) * nT + fT * rec_sum
+            dnS = I_fun(t) - (k_S_rnr + k_isc) * nS - np.sum(w_E * CS) + fS * rec_sum + k_risc * nT
+            dnT = k_isc * nS - (k_T_rnr + k_risc) * nT + fT * rec_sum
 
             return np.concatenate(([dnS, dnT], CS - CR))
 
@@ -1452,12 +1986,10 @@ class LPLModelST(LPLModel):
 
     def build_semianalytical_emitter(self, params: Parameters, T: float) -> EmitterSystem:
         # singlet/triplet with ISC/RISC; bi-exponential decay of the emitter states
-        k_S = params['k_S_rnr'].value + params['k_isc'].value
-        k_T = params['k_T_rnr'].value + params['k_risc'].value
-        M = np.array([[k_S, -params['k_risc'].value],
-                      [-params['k_isc'].value, k_T]])
-        return EmitterSystem(M=M, g=np.array([1.0, 0.0]), f=np.array([1 / 4, 3 / 4]), c=np.array([1.0, 0.0]),
-                             k_sep=self.capture_rates(params, T))
+        k_S = params["k_S_rnr"].value + params["k_isc"].value
+        k_T = params["k_T_rnr"].value + params["k_risc"].value
+        M = np.array([[k_S, -params["k_risc"].value], [-params["k_isc"].value, k_T]])
+        return EmitterSystem(M=M, g=np.array([1.0, 0.0]), f=np.array([1 / 4, 3 / 4]), c=np.array([1.0, 0.0]), k_sep=self.capture_rates(params, T))
 
     def process_solution(self, params: Parameters | None = None):
         params = self.params if params is None else params
@@ -1467,8 +1999,8 @@ class LPLModelST(LPLModel):
         self.pair_conc = np.trapezoid(self.lpl_phase_solution[2:, :], self.Es, axis=0)[:, None]
 
         # fill matrix_opt
-        amp_S = params['amp_S'].value
-        amp_T = params['amp_T'].value
+        amp_S = params["amp_S"].value
+        amp_T = params["amp_T"].value
         self.matrix_opt = amp_S * exc_state_S + amp_T * exc_state_T
 
 
@@ -1497,21 +2029,20 @@ class LPLModelSTDispersion(LPLModel):
 
         super().__init__(dataset, 2 * self.n_disp, set_model)
 
-
     def init_params(self) -> Parameters:
         params = super().init_params()
 
         # global amplitude for multi-experiment fit
-        params.add('amp_S', value=1, min=0, max=np.inf, vary=True)
-        params.add('amp_T', value=1, min=0, max=np.inf, vary=True)
-        params.add('k_S_rnr', value=1e5, min=0, max=1e10, vary=True)
-        params.add('k_S_rnr_sigma', value=0, min=0, max=np.inf, vary=True)
-        params.add('k_T_rnr', value=1, min=0, max=1e10, vary=True)
-        params.add('k_T_rnr_sigma', value=0, min=0, max=np.inf, vary=True)
-        params.add('k_isc', value=1e2, min=0, max=1e10, vary=True)
-        params.add('k_isc_sigma', value=0, min=0, max=np.inf, vary=True)
-        params.add('k_risc', value=0, min=0, max=1e10, vary=True)
-        params.add('k_risc_sigma', value=0, min=0, max=np.inf, vary=True)
+        params.add("amp_S", value=1, min=0, max=np.inf, vary=True)
+        params.add("amp_T", value=1, min=0, max=np.inf, vary=True)
+        params.add("k_S_rnr", value=1e5, min=0, max=1e10, vary=True)
+        params.add("k_S_rnr_sigma", value=0, min=0, max=np.inf, vary=True)
+        params.add("k_T_rnr", value=1, min=0, max=1e10, vary=True)
+        params.add("k_T_rnr_sigma", value=0, min=0, max=np.inf, vary=True)
+        params.add("k_isc", value=1e2, min=0, max=1e10, vary=True)
+        params.add("k_isc_sigma", value=0, min=0, max=np.inf, vary=True)
+        params.add("k_risc", value=0, min=0, max=1e10, vary=True)
+        params.add("k_risc_sigma", value=0, min=0, max=np.inf, vary=True)
 
         return params
 
@@ -1537,7 +2068,7 @@ class LPLModelSTDispersion(LPLModel):
 
         log_sigma = np.sqrt(np.log1p((sigma / rate) ** 2))
         a = corr * log_sigma
-        return rate * np.exp(a * z - 0.5 * a ** 2)
+        return rate * np.exp(a * z - 0.5 * a**2)
 
     def _population_pdf(self) -> np.ndarray:
         p = self.gaussian(self.kST_points, 0, 1)
@@ -1563,15 +2094,15 @@ class LPLModelSTDispersion(LPLModel):
         w_z = self.kST_weights
         p = self._population_pdf()
 
-        s0 = 10 ** params['log_s0'].value
+        s0 = 10 ** params["log_s0"].value
         fS = 1 / 4
         fT = 3 / 4
 
         corr = self.rate_z_corr
-        k_S_rnr_points = self._lognormal_rates(params['k_S_rnr'].value, params['k_S_rnr_sigma'].value, corr['k_S_rnr'])
-        k_T_rnr_points = self._lognormal_rates(params['k_T_rnr'].value, params['k_T_rnr_sigma'].value, corr['k_T_rnr'])
-        k_isc_points = self._lognormal_rates(params['k_isc'].value, params['k_isc_sigma'].value, corr['k_isc'])
-        k_risc_points = self._lognormal_rates(params['k_risc'].value, params['k_risc_sigma'].value, corr['k_risc'])
+        k_S_rnr_points = self._lognormal_rates(params["k_S_rnr"].value, params["k_S_rnr_sigma"].value, corr["k_S_rnr"])
+        k_T_rnr_points = self._lognormal_rates(params["k_T_rnr"].value, params["k_T_rnr_sigma"].value, corr["k_T_rnr"])
+        k_isc_points = self._lognormal_rates(params["k_isc"].value, params["k_isc_sigma"].value, corr["k_isc"])
+        k_risc_points = self._lognormal_rates(params["k_risc"].value, params["k_risc_sigma"].value, corr["k_risc"])
 
         def rhs(t, u):
             T = T_fun(t)
@@ -1624,10 +2155,10 @@ class LPLModelSTDispersion(LPLModel):
         nd = self.n_disp
         p = self._population_pdf()
         corr = self.rate_z_corr
-        k_S_rnr = self._lognormal_rates(params['k_S_rnr'].value, params['k_S_rnr_sigma'].value, corr['k_S_rnr'])
-        k_T_rnr = self._lognormal_rates(params['k_T_rnr'].value, params['k_T_rnr_sigma'].value, corr['k_T_rnr'])
-        k_isc = self._lognormal_rates(params['k_isc'].value, params['k_isc_sigma'].value, corr['k_isc'])
-        k_risc = self._lognormal_rates(params['k_risc'].value, params['k_risc_sigma'].value, corr['k_risc'])
+        k_S_rnr = self._lognormal_rates(params["k_S_rnr"].value, params["k_S_rnr_sigma"].value, corr["k_S_rnr"])
+        k_T_rnr = self._lognormal_rates(params["k_T_rnr"].value, params["k_T_rnr_sigma"].value, corr["k_T_rnr"])
+        k_isc = self._lognormal_rates(params["k_isc"].value, params["k_isc_sigma"].value, corr["k_isc"])
+        k_risc = self._lognormal_rates(params["k_risc"].value, params["k_risc_sigma"].value, corr["k_risc"])
 
         # per-node singlet/triplet blocks; states ordered [nS_0..nS_nd-1, nT_0..nT_nd-1]
         i = np.arange(nd)
@@ -1637,18 +2168,23 @@ class LPLModelSTDispersion(LPLModel):
         M[nd + i, i] = -k_isc
         M[nd + i, nd + i] = k_T_rnr + k_risc
         zeros = np.zeros(nd)
-        return EmitterSystem(M=M, g=np.concatenate((p, zeros)), f=np.concatenate((p / 4, 3 * p / 4)),
-                             c=np.concatenate((self.kST_weights, zeros)), k_sep=self.capture_rates(params, T))
+        return EmitterSystem(
+            M=M,
+            g=np.concatenate((p, zeros)),
+            f=np.concatenate((p / 4, 3 * p / 4)),
+            c=np.concatenate((self.kST_weights, zeros)),
+            k_sep=self.capture_rates(params, T),
+        )
 
     def process_solution(self, params: Parameters | None = None):
         params = self.params if params is None else params
 
-        nS = self.lpl_phase_solution[:self.n_disp, :]
-        nT = self.lpl_phase_solution[self.n_disp:2 * self.n_disp, :]
+        nS = self.lpl_phase_solution[: self.n_disp, :]
+        nT = self.lpl_phase_solution[self.n_disp : 2 * self.n_disp, :]
         exc_state_S = np.dot(self.kST_weights, nS)[:, None]
         exc_state_T = np.dot(self.kST_weights, nT)[:, None]
-        self.pair_conc = np.trapezoid(self.lpl_phase_solution[2 * self.n_disp:, :], self.Es, axis=0)[:, None]
+        self.pair_conc = np.trapezoid(self.lpl_phase_solution[2 * self.n_disp :, :], self.Es, axis=0)[:, None]
 
-        amp_S = params['amp_S'].value
-        amp_T = params['amp_T'].value
+        amp_S = params["amp_S"].value
+        amp_T = params["amp_T"].value
         self.matrix_opt = amp_S * exc_state_S + amp_T * exc_state_T
