@@ -101,6 +101,66 @@ def _iso_charge_nb(rho0, k, gen, times, w, rho_out, flux_out, add_flux):
 
 
 @njit(cache=True)
+def _xi_eff_nb(Q: float, denom: float, xi_sep: float, p: float) -> float:
+    """Effective filling barrier xi_sep / (1 + (Q / denom) ** p), overflow-safe."""
+    if Q <= 0.0 or denom <= 0.0:
+        return xi_sep
+    log_term = p * np.log(Q / denom)
+    if log_term > 700.0:
+        return 0.0
+    if log_term < -700.0:
+        return xi_sep
+    return xi_sep / (1.0 + np.exp(log_term))
+
+
+@njit(cache=True)
+def _iso_charge_Q_nb(rho, Es, k, base_gen, N_tot, T_iso, xi_sep, Q_c, p, times, w, rho_out, flux_out, add_flux):
+    """Midpoint exponential-Euler isothermal charging with accumulated-charge-dependent xi_eff(Q).
+
+    Advances ``rho`` in place. ``base_gen`` is ``phi_CS * I0 * rho0`` (without the xi_sep factor).
+    """
+    n = Es.shape[0]
+    nt = times.shape[0]
+    inv_kT = 1.0 / (KB_EV * T_iso)
+    denom = N_tot * Q_c
+    t_prev = 0.0
+    rho_mid = np.empty(n, dtype=np.float64)
+
+    for j in range(nt):
+        t = times[j]
+        dt = t - t_prev
+        if dt > 0.0:
+            Q0 = 0.0
+            for i in range(n):
+                Q0 += w[i] * rho[i]
+            xi0 = _xi_eff_nb(Q0, denom, xi_sep, p)
+
+            half = 0.5 * dt
+            Q_mid = 0.0
+            for i in range(n):
+                kt = k[i] * half
+                gi = base_gen[i] * np.exp(-xi0 * Es[i] * inv_kT)
+                rho_mid[i] = rho[i] * np.exp(-kt) + gi * half * _phi1_nb(kt)
+                Q_mid += w[i] * rho_mid[i]
+            xi_mid = _xi_eff_nb(Q_mid, denom, xi_sep, p)
+
+            for i in range(n):
+                kt = k[i] * dt
+                gi = base_gen[i] * np.exp(-xi_mid * Es[i] * inv_kT)
+                rho[i] = rho[i] * np.exp(-kt) + gi * dt * _phi1_nb(kt)
+
+        flux = 0.0
+        for i in range(n):
+            rho_out[i, j] = rho[i]
+            flux += w[i] * k[i] * rho[i]
+        if add_flux:
+            flux_out[j] += flux
+        else:
+            flux_out[j] = flux
+        t_prev = t
+
+
+@njit(cache=True)
 def _iso_decay_nb(rho0, k, times, w, rho_out, flux_out, add_flux):
     n = rho0.shape[0]
     nt = times.shape[0]
@@ -165,110 +225,6 @@ def _tl_decay_2d_nb(rho, k_tun, Es, times, T_mid, w, rho_out, flux_out):
         t_prev = times[j]
 
 
-@njit(cache=True)
-def _front_energy_nb(Es, cum_capacity, Q):
-    """Trap depth reached by filling capacity Q from the shallow side."""
-    if Q <= 0.0:
-        return Es[0]
-    if Q >= cum_capacity[cum_capacity.shape[0] - 1]:
-        return Es[Es.shape[0] - 1]
-    for i in range(1, cum_capacity.shape[0]):
-        if cum_capacity[i] >= Q:
-            c0 = cum_capacity[i - 1]
-            c1 = cum_capacity[i]
-            if c1 <= c0:
-                return Es[i]
-            f = (Q - c0) / (c1 - c0)
-            return Es[i - 1] + f * (Es[i] - Es[i - 1])
-    return Es[Es.shape[0] - 1]
-
-
-@njit(cache=True)
-def _charge_dose_E_nb(rho_start, rho0, k, Es, fill, times, w, pref, T, s0, rho_out, flux_out, add_flux):
-    """Charge E-traps with rho_0 as capacity. Deeper traps open as stored charge raises the filling front."""
-    n = Es.shape[0]
-    nt = times.shape[0]
-    rho = rho_start.copy()
-    cum = np.zeros(n)
-    for i in range(1, n):
-        cum[i] = cum[i - 1] + 0.5 * (rho0[i - 1] + rho0[i]) * (Es[i] - Es[i - 1])
-
-    kT = KB_EV * T
-    if kT < 1e-12:
-        kT = 1e-12
-    # traps shallower than this empty during charging, so the front starts at the shallowest traps that can hold charge
-    E_th = kT * np.log(max(s0, 1.0) / max(pref, 1e-30))
-
-    if not add_flux:
-        flux_out[0] = 0.0
-    flux = 0.0
-    for i in range(n):
-        rho_out[i, 0] = rho[i]
-        flux += w[i] * k[i] * rho[i]
-    flux_out[0] += flux
-
-    t_prev = times[0]
-    nsub = 4
-    for j in range(1, nt):
-        dt_total = times[j] - t_prev
-        if dt_total > 0.0:
-            dt = dt_total / nsub
-            for _ in range(nsub):
-                Q = 0.0
-                for i in range(n):
-                    Q += w[i] * rho[i]
-                E_F = _front_energy_nb(Es, cum, Q)
-                if E_F < E_th:
-                    E_F = E_th
-                if E_F > Es[n - 1]:
-                    E_F = Es[n - 1]
-                for i in range(n):
-                    access = 1.0 / (1.0 + np.exp((Es[i] - E_F) / kT))
-                    rate = pref * fill[i] * access
-                    kappa = k[i] + rate
-                    if kappa < 1e-30:
-                        rho[i] = rho[i] + rate * rho0[i] * dt
-                    else:
-                        rho_eq = rate * rho0[i] / kappa
-                        rho[i] = rho_eq + (rho[i] - rho_eq) * np.exp(-kappa * dt)
-                    if rho[i] > rho0[i]:
-                        rho[i] = rho0[i]
-                    elif rho[i] < 0.0:
-                        rho[i] = 0.0
-        flux = 0.0
-        for i in range(n):
-            rho_out[i, j] = rho[i]
-            flux += w[i] * k[i] * rho[i]
-        if add_flux:
-            flux_out[j] += flux
-        else:
-            flux_out[j] = flux
-        t_prev = times[j]
-
-
-@njit(cache=True)
-def _charge_capacity_nb(rho_start, rho0, k, times, w, pref, rho_out, flux_out, add_flux):
-    """Charge traps with capacity rho_0 and a dose-independent filling rate."""
-    n = rho0.shape[0]
-    nt = times.shape[0]
-    if not add_flux:
-        for j in range(nt):
-            flux_out[j] = 0.0
-    for i in range(n):
-        ki = k[i]
-        kappa = ki + pref
-        if kappa < 1e-30:
-            rho_eq = rho0[i]
-        else:
-            rho_eq = pref * rho0[i] / kappa
-        wki = w[i] * ki
-        rho_i = rho_start[i]
-        for j in range(nt):
-            rho = rho_eq + (rho_i - rho_eq) * np.exp(-kappa * times[j])
-            if rho > rho0[i]:
-                rho = rho0[i]
-            rho_out[i, j] = rho
-            flux_out[j] += wki * rho
 
 
 def _exp_convolutions(lam: np.ndarray, kappa: np.ndarray, h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1134,70 +1090,74 @@ class LPLModel(KineticModel):
         self.params = self.fit_result.params
 
 
-class LPLModelSimple1D(LPLModel):
+@dataclass
+class _TrapBlock:
+    """One 1-D trap manifold of :class:`LPLModelSimple1D`.
+
+    ``kind`` decides how the release rate follows the temperature: ``"E"`` traps have
+    ``k = s0 exp(-E / kB T)`` and are re-evaluated on a temperature ramp, ``"r"`` traps have the
+    temperature-independent tunneling rate ``k = s0 exp(-2 beta r)``.
     """
 
-    No excited state, just traps and quantum yield of charge separation.
-    rho_0 is the trap capacity. 1D manifolds r or E, or both as separate manifolds.
+    kind: Literal["E", "r"]
+    axis: np.ndarray  # trap energies [eV] or tunneling distances [nm]
+    weights: np.ndarray  # trapezoid quadrature weights of ``axis``
+    rho0: np.ndarray  # trap capacity (empty-trap density) of each bin
+    k: np.ndarray  # release rate of each bin at the isothermal temperature
+    gen: np.ndarray  # filling rate of each bin (light on, constant xi_sep)
+    s0: float  # attempt frequency, needed to rebuild ``k`` at another temperature
+    base_gen: np.ndarray | None = None  # phi_CS * I0 * rho0 (without the xi_sep factor)
+    N_tot: float = 0.0  # integral of rho0 over axis
+    xi_sep: float = 0.0
+    Q_c: float = np.inf
+    p_Q: float = 1.0
 
-    Attributes
-    ----------
-
-    Methods
-    -------
-
-    ODE:
-
-    just thermal decay:
-
-    accumulation phase:
-        rho_i(t) = -k_i * rho_i(t) + k_sep * a_i(Q, T) * max(rho_0_i - rho_i, 0)
-
-    rho_0_i is the capacity of bin i. Q = int rho dE is the stored charge.
-    The filling front E_F(Q) starts at the shallowest traps that can hold charge at the charging temperature and moves deeper as Q grows:
-        a_i = exp(-xi_sep * E_i / k_B T) / (1 + exp((E_i - E_F) / k_B T))
-    xi_sep = 0 leaves only the dose-dependent front. xi_sep > 0 further suppresses deep traps at low T.
-
-    recombination phase:
-        I(t) = 0
-
-    arrhenius rate:
-    ki(T) = s0 * exp(-E_i / k_B T)
-
-    tc = sum(rho_i(t))
-
-    LPL(t) = amp_LPL *  -d tc(t) / dt
-
-    addition of separate distance-only dependent trap-distribution
-
-    accumulation phase:
-        rho_i(t) = -k_T_i * rho_i(t) + k_sep * a_i(Q, T) * max(rho_0_i - rho_i, 0)
-        ksi_i(t) = -k_r_i * ksi_i(t) + k_sep * max(rho_0_i - ksi_i, 0)
-
-    ki(r) = s0 * exp(-2 beta_i r)
-
-    tc = sum(rho_i(t)) + sum(ksi_i(t))
-
-    LPL(t) = amp_LPL *  -d tc(t) / dt
+    @property
+    def size(self) -> int:
+        return self.axis.size
 
 
+class LPLModelSimple1D(LPLModel):
+    """No excited state, just traps and the quantum yield of charge separation.
+
+    ``rho_0`` is the trap capacity. The trap manifold is 1-D in energy (``E``), in tunneling
+    distance (``r``), or both as two independent blocks (``Er``). Charging of trap bin ``i``
+    with light on, and recombination with light off:
+
+        d rho_i / dt = -k_i rho_i(t) + phi_CS * I * rho_0_i * exp(-xi_eff E_i / k_B T)
+
+    release rates:
+
+        k_i = s0 * exp(-E_i / k_B T)      E manifold (Arrhenius)
+        k_i = s0 * exp(-2 beta r_i)       r manifold (tunneling, temperature independent)
+
+    ``xi_sep = 0`` fills every trap at the same rate ``phi_CS * I``; ``xi_sep > 0`` suppresses
+    deep traps at low temperature. When ``self.dose_dependent_filling`` is ``False`` (default),
+    ``xi_eff = xi_sep`` is constant. When ``True``, ``xi_eff`` decreases with the normalized
+    accumulated charge ``Q_norm = int rho(E) dE / int rho_0(E) dE``:
+
+        xi_eff(Q) = xi_sep / (1 + (Q_norm / Q_c) ** p_Q)
+
+    so shallow traps fill first at low dose and deeper traps open up at higher accumulated charge
+    without introducing a trap-capacity clamp.
+
+        tc = sum(rho_i(t)),    LPL(t) = amp_LPL * (-d tc / dt)
     """
 
     name = "LPL model with no excited state, just traps"
 
     def __init__(self, dataset: Dataset | None = None, n_species: int = 1, set_model: bool = False):
         self.manifold: Literal["E", "r", "Er"] = "E"
+        self.dose_dependent_filling: bool = False
+        self.n_acum_steps: int = 200
+        self._blocks: tuple[_TrapBlock, ...] = ()
         super().__init__(dataset, n_species, set_model)
 
     def init_params(self) -> Parameters:
-        # params = super().init_params()
         params = Parameters()
 
-        if "E" in self.manifold:
-            self._add_distribution_params(params, "E")
-
-        if "r" in self.manifold:
-            self._add_distribution_params(params, "r")
+        for kind in self._block_kinds:
+            self._add_distribution_params(params, kind)
 
         params.add("log_s0", value=13, min=5, max=20, vary=False)
         params.add("beta", value=1, min=0, max=np.inf, vary=False)  # for Miller-Abraham rate constant
@@ -1206,132 +1166,153 @@ class LPLModelSimple1D(LPLModel):
         params.add("phi_CS", value=0.1, min=0, max=1, vary=True)
         params.add("log_amp_LPL", value=5, min=-20, max=20, vary=True)
 
-        # filling rate into vacant traps; scaled by the illumination relative to the default 2 mW, 365 nm
-        params.add("k_sep_0", value=1.0, min=0, max=1e6, vary=True)
-
-        # trap filling ~ exp(-xi_sep E / k_B T); xi_sep = 0 leaves the dose-dependent front
+        # trap filling ~ exp(-xi_eff E / k_B T); xi_sep = 0 fills all traps equally
         if "E" in self.manifold:
             params.add("xi_sep", value=0, min=0, max=np.inf, vary=False)
+            if self.dose_dependent_filling:
+                # xi_eff(Q) = xi_sep / (1 + (Q_norm / 10**log_Q_c) ** p_Q), Q_norm = Q / N_tot
+                params.add("log_Q_c", value=15, min=-20, max=40, vary=True)
+                params.add("p_Q", value=1, min=0.05, max=10, vary=False)
 
         return params
 
     @property
+    def _block_kinds(self) -> tuple[Literal["E", "r"], ...]:
+        """Trap manifolds that are simulated, in ODE state order."""
+        return tuple(kind for kind in ("E", "r") if kind in self.manifold)
+
+    @property
     def n_ode_states(self) -> int:
-        """Number of ODE state variables (species + trap bins)."""
-        n_states = 0
-        if "E" in self.manifold:
-            n_states += self.n_E
-        if "r" in self.manifold:
-            n_states += self.n_r
-        return 1 + n_states
+        """Number of ODE state variables (free carrier + trap bins)."""
+        return 1 + sum(getattr(self, f"n_{kind}") for kind in self._block_kinds)
 
-    def _scratch(self, name: str, shape: tuple[int, ...]) -> np.ndarray:
-        buf = self.__dict__.get(name)
-        if buf is None or buf.shape != shape:
-            buf = np.empty(shape, dtype=np.float64)
-            setattr(self, name, buf)
-        return buf
-
-    def _temp_array(self, t: np.ndarray) -> np.ndarray:
-        T = np.asarray(self.temp_fun(t), dtype=np.float64)
-        if T.ndim == 0:
-            return np.full(t.shape, T.item())
-        return T
-
-    def _prepare_simple1d(self, params: Parameters) -> None:
-        """Cache trap axes and weights; rebuild empty-trap densities for the current parameters."""
+    def _trap_axes(self) -> None:
+        """Cache the trap axes of the simulated manifolds."""
         key = (self.manifold, self.n_E, self.n_r, self.E_min, self.E_max, self.r_min, self.r_max)
-        if self.__dict__.get("_s1d_key") != key:
-            if "E" in self.manifold:
-                self.Es = np.linspace(self.E_min, self.E_max, self.n_E)
-                self._wE = self.trapezoid_weights(self.Es)
-            if "r" in self.manifold:
-                self.rs = np.linspace(self.r_min, self.r_max, self.n_r)
-                self._wr = self.trapezoid_weights(self.rs)
-            self._s1d_key = key
-
-        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c)
-        self._s0 = 10 ** params["log_s0"].value
-        self._beta = params["beta"].value
-        self._phi_CS = params["phi_CS"].value
-        I_ref = 2.0e-3 * 365e-9 / (sc.h * sc.c)
-        self._fill_pref = self._phi_CS * params["k_sep_0"].value * (self.I0 / I_ref)
+        if self.__dict__.get("_axes_key") == key:
+            return
         if "E" in self.manifold:
-            self._rho0_E = self._distribution(params, "E", self.Es)
-            # Boltzmann filling: low T populates shallow traps; high T approaches rho_0
-            self._fill_E = self.arrhenius(params["xi_sep"].value * self.Es, self._T_iso)
-            self._k_E = self._s0 * np.exp(-self.Es / (KB_EV * self._T_iso))
+            self.Es = np.linspace(self.E_min, self.E_max, self.n_E)
         if "r" in self.manifold:
-            self._rho0_r = self._distribution(params, "r", self.rs)
-            self._k_r = self._s0 * np.exp(-2.0 * self._beta * self.rs)
+            self.rs = np.linspace(self.r_min, self.r_max, self.n_r)
+        self._axes_key = key
 
-    def _trap_rho0(self) -> np.ndarray:
+    def _prepare(self, params: Parameters) -> None:
+        """Build one trap block per simulated manifold at the isothermal temperature ``self._T_iso``."""
+        self._trap_axes()
+        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c)
+        s0 = 10 ** params["log_s0"].value
+        beta = params["beta"].value
+        # photons absorbed per second, shared by every trap bin
+        fill_pref = params["phi_CS"].value * self.I0
+        xi_sep = params["xi_sep"].value if "E" in self.manifold else 0.0
+        if self.dose_dependent_filling and "E" in self.manifold:
+            if "log_Q_c" not in params:
+                raise ValueError("Parameter 'log_Q_c' is missing; call init_params()/set_model() after enabling dose_dependent_filling.")
+            Q_c = 10.0 ** params["log_Q_c"].value
+            p_Q = params["p_Q"].value if "p_Q" in params else 1.0
+        else:
+            Q_c = np.inf
+            p_Q = 1.0
+
+        blocks = []
+        for kind in self._block_kinds:
+            axis = self.Es if kind == "E" else self.rs
+            weights = self.trapezoid_weights(axis)
+            rho0 = self._distribution(params, kind, axis)
+            base_gen = fill_pref * rho0
+            N_tot = float(weights @ rho0)
+            if kind == "E":
+                k = s0 * np.exp(-axis / (KB_EV * self._T_iso))
+                # Boltzmann filling: low T favours shallow traps, xi_sep = 0 fills all equally
+                fill = self.arrhenius(xi_sep * axis, self._T_iso)
+                block_xi, block_Qc, block_pQ = xi_sep, Q_c, p_Q
+            else:
+                # tunneling is temperature independent
+                k = s0 * np.exp(-2.0 * beta * axis)
+                fill = np.ones_like(axis)
+                block_xi, block_Qc, block_pQ = 0.0, np.inf, 1.0
+            blocks.append(
+                _TrapBlock(kind, axis, weights, rho0, k, base_gen * fill, s0, base_gen, N_tot, block_xi, block_Qc, block_pQ)
+            )
+        self._blocks = tuple(blocks)
+
+    def _iter_blocks(self):
+        """Yield ``(block, trap_slice, state_slice)``; the state carries the flux in row 0."""
+        start = 0
+        for block in self._blocks:
+            yield block, slice(start, start + block.size), slice(start + 1, start + 1 + block.size)
+            start += block.size
+
+    def _initial_traps(self) -> np.ndarray:
+        """Starting trap population of the accumulation phase."""
         n_traps = self.n_ode_states - 1
         if self.initial_state is None:
-            rho = self._scratch("_rho_zero", (n_traps,))
-            rho.fill(0.0)
-            return rho
+            return np.zeros(n_traps)
         return np.asarray(self.initial_state[1 : 1 + n_traps], dtype=np.float64)
 
-    def _fill_isothermal(self, rho0: np.ndarray, times: np.ndarray, sol: np.ndarray, charge: bool) -> None:
+    def _fill_isothermal(self, rho_start: np.ndarray, times: np.ndarray, sol: np.ndarray, charge: bool) -> None:
+        """Isothermal charging (light on) or decay (light off) of every trap block."""
         flux = sol[0]
-        offset = 1
-        add_flux = False
-        if "E" in self.manifold:
-            rho_E = rho0[: self.n_E]
-            out_E = sol[offset : offset + self.n_E]
+        flux[:] = 0.0
+        for block, trap_slice, state_slice in self._iter_blocks():
+            rho = np.asarray(rho_start[trap_slice], dtype=np.float64)
             if charge:
-                _charge_dose_E_nb(
-                    rho_E, self._rho0_E, self._k_E, self.Es, self._fill_E, times, self._wE,
-                    self._fill_pref, self._T_iso, self._s0, out_E, flux, add_flux,
-                )
+                if self.dose_dependent_filling and block.kind == "E" and block.xi_sep > 0.0 and np.isfinite(block.Q_c):
+                    rho_work = np.array(rho, dtype=np.float64, copy=True)
+                    _iso_charge_Q_nb(
+                        rho_work,
+                        block.axis,
+                        block.k,
+                        block.base_gen,
+                        block.N_tot,
+                        self._T_iso,
+                        block.xi_sep,
+                        block.Q_c,
+                        block.p_Q,
+                        times,
+                        block.weights,
+                        sol[state_slice],
+                        flux,
+                        True,
+                    )
+                else:
+                    _iso_charge_nb(rho, block.k, block.gen, times, block.weights, sol[state_slice], flux, True)
             else:
-                _iso_decay_nb(rho_E, self._k_E, times, self._wE, out_E, flux, add_flux)
-            offset += self.n_E
-            add_flux = True
-        if "r" in self.manifold:
-            rho_r = rho0[offset - 1 :]
-            out_r = sol[offset : offset + self.n_r]
-            if charge:
-                _charge_capacity_nb(rho_r, self._rho0_r, self._k_r, times, self._wr, self._fill_pref, out_r, flux, add_flux)
+                _iso_decay_nb(rho, block.k, times, block.weights, sol[state_slice], flux, True)
+
+    def _fill_tl(self, rho_start: np.ndarray, t_lpl: np.ndarray, sol: np.ndarray) -> None:
+        """Decay on a temperature ramp, using the midpoint temperature of each time step."""
+        t_mid = np.empty_like(t_lpl)
+        t_mid[0] = 0.5 * t_lpl[0]
+        t_mid[1:] = 0.5 * (t_lpl[1:] + t_lpl[:-1])
+        T_mid = self._eval_temperature(t_mid)
+
+        flux = sol[0]
+        flux[:] = 0.0
+        for block, trap_slice, state_slice in self._iter_blocks():
+            if block.kind == "E":
+                rho = np.array(rho_start[trap_slice], dtype=np.float64)  # the kernel advances it in place
+                _tl_decay_E_nb(rho, block.axis, block.s0, t_lpl, T_mid, block.weights, sol[state_slice], flux, True)
             else:
-                _iso_decay_nb(rho_r, self._k_r, times, self._wr, out_r, flux, add_flux)
+                # the tunneling rate does not follow the temperature ramp
+                _iso_decay_nb(rho_start[trap_slice], block.k, t_lpl, block.weights, sol[state_slice], flux, True)
 
     def isothermal_solution(self, u0: np.ndarray, times: np.ndarray, T: float, params: Parameters, irradiation: bool = True) -> np.ndarray:
         self._T_iso = float(T)
-        self._prepare_simple1d(params)
+        self._prepare(params)
         times = np.asarray(times, dtype=np.float64)
-        rho0 = np.asarray(u0[1:], dtype=np.float64)
         sol = np.empty((self.n_ode_states, times.size), dtype=np.float64)
-        self._fill_isothermal(rho0, times, sol, irradiation)
+        self._fill_isothermal(np.asarray(u0[1:], dtype=np.float64), times, sol, irradiation)
         return sol
 
     def TL_solution_decay(self, u0: np.ndarray, params: Parameters) -> np.ndarray:
         t_lpl = np.asarray(self.t_lpl, dtype=np.float64)
-        self._T_iso = float(self._temp_array(t_lpl[:1])[0])
-        self._prepare_simple1d(params)
-        rho0 = np.asarray(u0[1:], dtype=np.float64)
+        self._T_iso = float(self._eval_temperature(t_lpl[:1])[0])
+        self._prepare(params)
         sol = np.empty((self.n_ode_states, t_lpl.size), dtype=np.float64)
-        self._fill_tl(rho0, t_lpl, sol)
+        self._fill_tl(np.asarray(u0[1:], dtype=np.float64), t_lpl, sol)
         return sol
-
-    def _fill_tl(self, rho0: np.ndarray, t_lpl: np.ndarray, sol: np.ndarray) -> None:
-        t_mid = self._scratch("_t_mid", t_lpl.shape)
-        t_mid[0] = 0.5 * t_lpl[0]
-        t_mid[1:] = 0.5 * (t_lpl[1:] + t_lpl[:-1])
-        T_mid = self._temp_array(t_mid)
-        flux = sol[0]
-        offset = 1
-        add_flux = False
-        if "E" in self.manifold:
-            rho_E = self._scratch("_rho_E_tl", (self.n_E,))
-            rho_E[:] = rho0[: self.n_E]
-            _tl_decay_E_nb(rho_E, self.Es, self._s0, t_lpl, T_mid, self._wE, sol[offset : offset + self.n_E], flux, add_flux)
-            offset += self.n_E
-            add_flux = True
-        if "r" in self.manifold:
-            # tunneling rate is temperature independent
-            _iso_decay_nb(rho0[offset - 1 :], self._k_r, t_lpl, self._wr, sol[offset : offset + self.n_r], flux, add_flux)
 
     def simulate(self, params: Parameters | None = None, times: np.ndarray | None = None) -> np.ndarray:
         params = self.params if params is None else params
@@ -1339,29 +1320,27 @@ class LPLModelSimple1D(LPLModel):
         self.t_lpl = self.dataset.times if self.dataset is not None else times
         t_lpl = np.asarray(self.t_lpl, dtype=np.float64)
         self.t_lpl = t_lpl
-        T_lpl = self._temp_array(t_lpl)
+        T_lpl = self._eval_temperature(t_lpl)
+        # charging happens at the temperature where the recorded window starts
         self._T_iso = float(T_lpl[0])
-        self._prepare_simple1d(params)
+        self._prepare(params)
 
-        rho0 = self._trap_rho0()
-        do_acc = self.exposure_time_s is not None and self.exposure_time_s > 0
-
-        if do_acc:
-            if self.__dict__.get("_acc_exposure") != self.exposure_time_s:
-                self.t_acum = np.linspace(0.0, self.exposure_time_s, 100)
-                self._acc_exposure = self.exposure_time_s
+        rho_start = self._initial_traps()
+        if self.exposure_time_s is not None and self.exposure_time_s > 0:
+            n_steps = max(int(self.n_acum_steps), 2)
+            self.t_acum = np.concatenate(([0.0], np.geomspace(1e-6 * self.exposure_time_s, self.exposure_time_s, n_steps - 1)))
             acc = np.empty((self.n_ode_states, self.t_acum.size), dtype=np.float64)
-            self._fill_isothermal(rho0, self.t_acum, acc, True)
+            self._fill_isothermal(rho_start, self.t_acum, acc, True)
             self.accum_phase_solution = acc
-            rho0 = np.ascontiguousarray(acc[1:, -1])
+            rho_start = np.ascontiguousarray(acc[1:, -1])
         else:
             self.accum_phase_solution = None
 
         dec = np.empty((self.n_ode_states, t_lpl.size), dtype=np.float64)
         if np.ptp(T_lpl) < 1e-6:
-            self._fill_isothermal(rho0, t_lpl, dec, False)
+            self._fill_isothermal(rho_start, t_lpl, dec, False)
         else:
-            self._fill_tl(rho0, t_lpl, dec)
+            self._fill_tl(rho_start, t_lpl, dec)
         self.lpl_phase_solution = dec
 
         if self.post_simulate_callback is not None:
@@ -1373,58 +1352,69 @@ class LPLModelSimple1D(LPLModel):
         params = self.params if params is None else params
         sol = self.lpl_phase_solution
 
-        pair = np.empty(sol.shape[1], dtype=np.float64)
-        if self.manifold == "E":
-            pair[:] = self._wE @ sol[1:]
-        elif self.manifold == "r":
-            pair[:] = self._wr @ sol[1:]
-        else:
-            pair[:] = self._wE @ sol[1 : 1 + self.n_E]
-            pair += self._wr @ sol[1 + self.n_E :]
+        # total trap population, i.e. the charge available for recombination
+        pair = np.zeros(sol.shape[1], dtype=np.float64)
+        for block, _, state_slice in self._iter_blocks():
+            pair += block.weights @ sol[state_slice]
         self.pair_conc = pair[:, None]
 
         amp = 10 ** params["log_amp_LPL"].value
         if self.PLQY_fun is None:
-            self.matrix_opt = amp * sol[0][:, None]
+            PLQY = np.ones(sol.shape[1])
         else:
-            PLQY = np.atleast_1d(self.PLQY_fun(self._temp_array(self.t_lpl)))[:, None]
-            self.matrix_opt = amp * sol[0][:, None] * PLQY
+            PLQY = np.atleast_1d(self.PLQY_fun(self._eval_temperature(self.t_lpl)))
+        self.matrix_opt = amp * sol[0][:, None] * PLQY[:, None]
+
+
+@dataclass
+class _TrapGrid2D:
+    """The (r, E) trap grid of :class:`LPLModelSimple2D`, flattened in C order.
+
+    The flat index runs over ``r`` first and ``E`` second, matching the ``reshape(n_r, n_E)``
+    used by the plots. Traps are labelled by tunneling distance ``r`` and depth ``E`` with the
+    Miller-Abrahams rate ``k = s0 exp(-2 beta r) exp(-E / kB T)``, so only the ``E`` part
+    follows a temperature ramp.
+    """
+
+    r_axis: np.ndarray  # tunneling distances [nm]
+    E_axis: np.ndarray  # trap energies [eV]
+    k_tun: np.ndarray  # s0 exp(-2 beta r) of each r bin
+    weights: np.ndarray  # trapezoid quadrature weights of the flattened grid
+    rho0: np.ndarray  # trap capacity (empty-trap density) of each bin
+    k: np.ndarray  # release rate of each bin at the isothermal temperature
+    gen: np.ndarray  # filling rate of each bin (light on)
+
+    @property
+    def size(self) -> int:
+        return self.weights.size
 
 
 class LPLModelSimple2D(LPLModel):
-    """
+    """No excited state, just traps on a 2D (r, E) grid and the quantum yield of charge separation.
 
-    No excited state, just traps and quantum yield of charge separation.
-    No charge capacity, 2D both manifolds
+    No charge capacity, so every trap bin charges at the same relative rate and may overshoot
+    ``rho_0``; charging with light on, recombination with light off:
 
-    Attributes
-    ----------
+        rho_ij(t) = -k_ij rho_ij(t) + phi_CS * I * rho_0_ij
 
-    Methods
-    -------
+    Miller-Abrahams release rate:
 
-    ODE:
+        k_ij(r, E, T) = s0 * exp(-2 beta r_i) * exp(-E_j / k_B T)
 
-    just thermal decay:
-
-    accumulation phase:
-        rho_ij(t) = -k_T_ij * rho_ij(t) + phi_CS * I(t) * rho_0_ij
-
-    recombination phase:
-        I(t) = 0
-
-    miller-abrahams rate:
-    k_T_ij(r, E, T) = s0 * exp(-2 beta_i r) * exp(-E_i / k_B T)
-
+        tc = sum(rho_ij(t)),    LPL(t) = amp_LPL * (-d tc / dt)
     """
 
     name = "LPL model with no excited state, just traps"
 
+    def __init__(self, dataset: Dataset | None = None, n_species: int = 1, set_model: bool = False):
+        self._grid: _TrapGrid2D | None = None
+        super().__init__(dataset, n_species, set_model)
+
     def init_params(self) -> Parameters:
         params = Parameters()
 
-        self._add_distribution_params(params, "E")
-        self._add_distribution_params(params, "r")
+        for axis in ("E", "r"):
+            self._add_distribution_params(params, axis)
 
         params.add("log_s0", value=13, min=5, max=20, vary=False)
         params.add("beta", value=1, min=0, max=np.inf, vary=False)  # for Miller-Abraham rate constant
@@ -1437,64 +1427,64 @@ class LPLModelSimple2D(LPLModel):
 
     @property
     def n_ode_states(self) -> int:
-        """Number of ODE state variables (species + trap bins)."""
+        """Number of ODE state variables (free carrier + trap bins)."""
         return 1 + self.n_E * self.n_r
 
-    def _scratch(self, name: str, shape: tuple[int, ...]) -> np.ndarray:
-        buf = self.__dict__.get(name)
-        if buf is None or buf.shape != shape:
-            buf = np.empty(shape, dtype=np.float64)
-            setattr(self, name, buf)
-        return buf
-
-    def _temp_array(self, t: np.ndarray) -> np.ndarray:
-        T = np.asarray(self.temp_fun(t), dtype=np.float64)
-        if T.ndim == 0:
-            return np.full(t.shape, T.item())
-        return T
-
-    def _prepare_simple2d(self, params: Parameters) -> None:
-        """Cache the (r, E) grid and rebuild rates and the empty-trap density."""
+    def _trap_axes(self) -> None:
+        """Cache the (r, E) grid axes."""
         key = (self.n_E, self.n_r, self.E_min, self.E_max, self.r_min, self.r_max)
-        if self.__dict__.get("_s2d_key") != key:
-            self.Es = np.linspace(self.E_min, self.E_max, self.n_E)
-            self.rs = np.linspace(self.r_min, self.r_max, self.n_r)
-            self._w2 = np.outer(self.trapezoid_weights(self.rs), self.trapezoid_weights(self.Es)).ravel()
-            self._s2d_key = key
+        if self.__dict__.get("_axes_key") == key:
+            return
+        self.Es = np.linspace(self.E_min, self.E_max, self.n_E)
+        self.rs = np.linspace(self.r_min, self.r_max, self.n_r)
+        self._axes_key = key
 
+    def _prepare(self, params: Parameters) -> None:
+        """Build the trap grid with rates at the isothermal temperature ``self._T_iso``."""
+        self._trap_axes()
         self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c)
         s0 = 10 ** params["log_s0"].value
         beta = params["beta"].value
-        rho_r = self._distribution(params, "r", self.rs)
-        rho_E = self._distribution(params, "E", self.Es)
-        # flatten (n_r, n_E) in C order, matching reshape(n_r, n_E) used by the plots
-        self._rho0 = (rho_r[:, None] * rho_E[None, :]).ravel()
-        self._gen = params["phi_CS"].value * self.I0 * self._rho0
-        self._k_tun = s0 * np.exp(-2.0 * beta * self.rs)
-        arr = np.exp(-self.Es / (KB_EV * self._T_iso))
-        self._k = (self._k_tun[:, None] * arr[None, :]).ravel()
+        rho0 = np.outer(self._distribution(params, "r", self.rs), self._distribution(params, "E", self.Es))
+        k_tun = s0 * np.exp(-2.0 * beta * self.rs)
+        arrhenius = np.exp(-self.Es / (KB_EV * self._T_iso))
+        self._grid = _TrapGrid2D(
+            r_axis=self.rs,
+            E_axis=self.Es,
+            k_tun=k_tun,
+            weights=np.outer(self.trapezoid_weights(self.rs), self.trapezoid_weights(self.Es)).ravel(),
+            rho0=rho0.ravel(),
+            k=np.outer(k_tun, arrhenius).ravel(),
+            gen=(params["phi_CS"].value * self.I0 * rho0).ravel(),
+        )
 
-    def _trap_rho0(self) -> np.ndarray:
-        n_traps = self.n_E * self.n_r
+    def _initial_traps(self) -> np.ndarray:
+        """Starting trap population of the accumulation phase."""
+        n_traps = self.n_ode_states - 1
         if self.initial_state is None:
-            rho = self._scratch("_rho_zero", (n_traps,))
-            rho.fill(0.0)
-            return rho
+            return np.zeros(n_traps)
         return np.asarray(self.initial_state[1 : 1 + n_traps], dtype=np.float64)
 
-    def _fill_isothermal(self, rho0: np.ndarray, times: np.ndarray, sol: np.ndarray, charge: bool) -> None:
+    def _fill_isothermal(self, rho_start: np.ndarray, times: np.ndarray, sol: np.ndarray, charge: bool) -> None:
+        """Exact isothermal charging (light on) or decay (light off) on the whole grid."""
+        flux = sol[0]
+        flux[:] = 0.0
+        grid = self._grid
         if charge:
-            _iso_charge_nb(rho0, self._k, self._gen, times, self._w2, sol[1:], sol[0], False)
+            _iso_charge_nb(rho_start, grid.k, grid.gen, times, grid.weights, sol[1:], flux, True)
         else:
-            _iso_decay_nb(rho0, self._k, times, self._w2, sol[1:], sol[0], False)
+            _iso_decay_nb(rho_start, grid.k, times, grid.weights, sol[1:], flux, True)
 
-    def _fill_tl(self, rho0: np.ndarray, t_lpl: np.ndarray, sol: np.ndarray) -> None:
-        t_mid = self._scratch("_t_mid", t_lpl.shape)
+    def _fill_tl(self, rho_start: np.ndarray, t_lpl: np.ndarray, sol: np.ndarray) -> None:
+        """Decay on a temperature ramp, using the midpoint temperature of each time step."""
+        t_mid = np.empty_like(t_lpl)
         t_mid[0] = 0.5 * t_lpl[0]
         t_mid[1:] = 0.5 * (t_lpl[1:] + t_lpl[:-1])
-        rho = self._scratch("_rho_tl", rho0.shape)
-        rho[:] = rho0
-        _tl_decay_2d_nb(rho, self._k_tun, self.Es, t_lpl, self._temp_array(t_mid), self._w2, sol[1:], sol[0])
+        T_mid = self._eval_temperature(t_mid)
+
+        grid = self._grid
+        rho = np.array(rho_start, dtype=np.float64)  # the kernel advances it in place
+        _tl_decay_2d_nb(rho, grid.k_tun, grid.E_axis, t_lpl, T_mid, grid.weights, sol[1:], sol[0])
 
     def simulate(self, params: Parameters | None = None, times: np.ndarray | None = None) -> np.ndarray:
         params = self.params if params is None else params
@@ -1502,30 +1492,28 @@ class LPLModelSimple2D(LPLModel):
         self.t_lpl = self.dataset.times if self.dataset is not None else times
         t_lpl = np.asarray(self.t_lpl, dtype=np.float64)
         self.t_lpl = t_lpl
-        T_lpl = self._temp_array(t_lpl)
-        # charging is isothermal at the temperature where the recorded window starts
+        T_lpl = self._eval_temperature(t_lpl)
+        # charging happens at the temperature where the recorded window starts
         self._T_iso = float(T_lpl[0])
-        self._prepare_simple2d(params)
+        self._prepare(params)
 
-        rho0 = self._trap_rho0()
-        do_acc = self.exposure_time_s is not None and self.exposure_time_s > 0
-
-        if do_acc:
+        rho_start = self._initial_traps()
+        if self.exposure_time_s is not None and self.exposure_time_s > 0:
             if self.__dict__.get("_acc_exposure") != self.exposure_time_s:
                 self.t_acum = np.linspace(0.0, self.exposure_time_s, 100)
                 self._acc_exposure = self.exposure_time_s
             acc = np.empty((self.n_ode_states, self.t_acum.size), dtype=np.float64)
-            self._fill_isothermal(rho0, self.t_acum, acc, True)
+            self._fill_isothermal(rho_start, self.t_acum, acc, True)
             self.accum_phase_solution = acc
-            rho0 = np.ascontiguousarray(acc[1:, -1])
+            rho_start = np.ascontiguousarray(acc[1:, -1])
         else:
             self.accum_phase_solution = None
 
         dec = np.empty((self.n_ode_states, t_lpl.size), dtype=np.float64)
         if np.ptp(T_lpl) < 1e-6:
-            self._fill_isothermal(rho0, t_lpl, dec, False)
+            self._fill_isothermal(rho_start, t_lpl, dec, False)
         else:
-            self._fill_tl(rho0, t_lpl, dec)
+            self._fill_tl(rho_start, t_lpl, dec)
         self.lpl_phase_solution = dec
 
         if self.post_simulate_callback is not None:
@@ -1537,14 +1525,15 @@ class LPLModelSimple2D(LPLModel):
         params = self.params if params is None else params
         sol = self.lpl_phase_solution
 
-        self.pair_conc = (self._w2 @ sol[1:])[:, None]
+        # total trap population, i.e. the charge available for recombination
+        self.pair_conc = (self._grid.weights @ sol[1:])[:, None]
 
         amp = 10 ** params["log_amp_LPL"].value
         if self.PLQY_fun is None:
-            self.matrix_opt = amp * sol[0][:, None]
+            PLQY = np.ones(sol.shape[1])
         else:
-            PLQY = np.atleast_1d(self.PLQY_fun(self._temp_array(self.t_lpl)))[:, None]
-            self.matrix_opt = amp * sol[0][:, None] * PLQY
+            PLQY = np.atleast_1d(self.PLQY_fun(self._eval_temperature(self.t_lpl)))
+        self.matrix_opt = amp * sol[0][:, None] * PLQY[:, None]
 
 
 class LPLModelCT(LPLModel):
