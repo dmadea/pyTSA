@@ -2177,3 +2177,725 @@ class LPLModelSTDispersion(LPLModel):
         amp_S = params["amp_S"].value
         amp_T = params["amp_T"].value
         self.matrix_opt = amp_S * exc_state_S + amp_T * exc_state_T
+
+
+# =============================================================================
+# Extended 1D trap models: Berthelot-Hurd phonon-assisted tunneling,
+# Meyer-Neldel compensation, multi-band finite trap capacity, dose-dependent
+# activated trapping, and thermally activated exciton-polaron quenching.
+# =============================================================================
+
+
+@njit(cache=True)
+def _t_eff_nb(T: float, theta_E: float) -> float:
+    """Quantum effective temperature (theta_E / 2) * coth(theta_E / (2 T))."""
+    T_safe = T if T > 1.0 else 1.0
+    if theta_E < 1e-4:
+        return T_safe
+    x = theta_E / (2.0 * T_safe)
+    if x > 50.0:
+        return 0.5 * theta_E
+    return (0.5 * theta_E) / np.tanh(x)
+
+
+@njit(cache=True)
+def _xi_eff_obs_nb(Q_obs: float, Q_c: float, xi: float, p_Q: float) -> float:
+    """Overflow-safe dose-dependent barrier xi / (1 + (Q_obs / Q_c) ** p_Q)."""
+    if xi <= 0.0 or Q_obs <= 0.0 or Q_c <= 0.0 or not np.isfinite(Q_c):
+        return xi
+    log_term = p_Q * np.log(Q_obs / Q_c)
+    if log_term > 700.0:
+        return 0.0
+    if log_term < -700.0:
+        return xi
+    return xi / (1.0 + np.exp(log_term))
+
+
+@njit(cache=True)
+def _step_pop_nb(n_cur: float, G: float, g_sat: float, k_loss: float, dt: float) -> float:
+    """Exact exponential-integrator step for dn/dt = G - (g_sat + k_loss) * n."""
+    rate = g_sat + k_loss
+    rt = rate * dt
+    if rt < 1e-7:
+        return n_cur + (G - rate * n_cur) * dt
+    neq = G / rate
+    return neq + (n_cur - neq) * np.exp(-rt)
+
+
+@njit(cache=True)
+def _iso_charge_multiband_nb(
+    pops,
+    axis,
+    k_iso,
+    G_bands,
+    gsat_bands,
+    weights,
+    amp_obs: float,
+    T_bar: float,
+    xi: float,
+    x_ref: float,
+    Q_c: float,
+    p_Q: float,
+    alpha_q: float,
+    b_T: float,
+    times,
+    rho_out,
+    flux_out,
+    add_flux: bool,
+):
+    """Midpoint exponential-Euler charging for multi-band traps with distinct capacities.
+
+    Advances ``pops`` of shape ``(n_bands, n_bins)`` in place and writes the total
+    populated density ``sum_b pops[b, :]`` to ``rho_out`` and recombination flux to
+    ``flux_out``.
+    """
+    nb = pops.shape[0]
+    n = pops.shape[1]
+    nt = times.shape[0]
+    t_prev = 0.0
+    use_bar = xi > 0.0
+
+    for j in range(nt):
+        t = times[j]
+        dt = t - t_prev
+        if dt > 0.0:
+            half = 0.5 * dt
+            Q0 = 0.0
+            for b in range(nb):
+                for i in range(n):
+                    Q0 += weights[i] * pops[b, i]
+            Q0_obs = amp_obs * Q0
+            xi0 = _xi_eff_obs_nb(Q0_obs, Q_c, xi, p_Q) if use_bar else 0.0
+            qf0 = 1.0 / (1.0 + alpha_q * Q0_obs) if alpha_q > 0.0 else 1.0
+
+            Q_mid = 0.0
+            for i in range(n):
+                bar0 = 1.0
+                if use_bar and xi0 > 0.0:
+                    dx = axis[i] - x_ref
+                    if dx > 0.0:
+                        bar0 = np.exp(-xi0 * dx / T_bar)
+                fac0 = qf0 * bar0
+                ki = k_iso[i] + b_T
+                for b in range(nb):
+                    pm = _step_pop_nb(pops[b, i], G_bands[b, i] * fac0, gsat_bands[b] * fac0, ki, half)
+                    Q_mid += weights[i] * pm
+
+            Qm_obs = amp_obs * Q_mid
+            xi_m = _xi_eff_obs_nb(Qm_obs, Q_c, xi, p_Q) if use_bar else 0.0
+            qfm = 1.0 / (1.0 + alpha_q * Qm_obs) if alpha_q > 0.0 else 1.0
+
+            for i in range(n):
+                barm = 1.0
+                if use_bar and xi_m > 0.0:
+                    dx = axis[i] - x_ref
+                    if dx > 0.0:
+                        barm = np.exp(-xi_m * dx / T_bar)
+                facm = qfm * barm
+                ki = k_iso[i] + b_T
+                for b in range(nb):
+                    pops[b, i] = _step_pop_nb(pops[b, i], G_bands[b, i] * facm, gsat_bands[b] * facm, ki, dt)
+
+        flux = 0.0
+        for i in range(n):
+            tot = 0.0
+            for b in range(nb):
+                tot += pops[b, i]
+            rho_out[i, j] = tot
+            flux += weights[i] * k_iso[i] * tot
+        if add_flux:
+            flux_out[j] += flux
+        else:
+            flux_out[j] = flux
+        t_prev = t
+
+
+@njit(cache=True)
+def _tl_decay_bh_nb(rho, us, T_B: float, theta_E: float, times, T_mid, w, rho_out, flux_out, add_flux: bool):
+    """Midpoint TL decay under Berthelot-Hurd phonon-assisted tunneling.
+
+    k(u, T) = exp(-u + T_eff(T, theta_E) / T_B).
+    """
+    n = us.shape[0]
+    nt = times.shape[0]
+    t_prev = 0.0
+    exp_neg_u = np.exp(-us)
+    for j in range(nt):
+        t = times[j]
+        dt = t - t_prev
+        th_fac = np.exp(_t_eff_nb(T_mid[j], theta_E) / T_B)
+        flux = 0.0
+        for i in range(n):
+            ki = th_fac * exp_neg_u[i]
+            rho[i] *= np.exp(-ki * dt)
+            rho_out[i, j] = rho[i]
+            flux += w[i] * ki * rho[i]
+        if add_flux:
+            flux_out[j] += flux
+        else:
+            flux_out[j] = flux
+        t_prev = t
+
+
+@njit(cache=True)
+def _tl_decay_mn_nb(rho, Es, s00: float, T_MN: float, times, T_mid, w, rho_out, flux_out, add_flux: bool):
+    """Midpoint TL decay under Meyer-Neldel compensation (or Arrhenius when T_MN <= 0).
+
+    k(E, T) = s00 * exp(E * (1 / (k_B T_MN) - 1 / (k_B T))).
+    """
+    n = Es.shape[0]
+    nt = times.shape[0]
+    t_prev = 0.0
+    inv_kb = 1.0 / KB_EV
+    inv_kTMN = (inv_kb / T_MN) if T_MN > 1.0 else 0.0
+    for j in range(nt):
+        t = times[j]
+        dt = t - t_prev
+        T_safe = T_mid[j] if T_mid[j] > 1.0 else 1.0
+        inv_kT = inv_kb / T_safe
+        flux = 0.0
+        for i in range(n):
+            ki = s00 * np.exp(Es[i] * (inv_kTMN - inv_kT))
+            rho[i] *= np.exp(-ki * dt)
+            rho_out[i, j] = rho[i]
+            flux += w[i] * ki * rho[i]
+        if add_flux:
+            flux_out[j] += flux
+        else:
+            flux_out[j] = flux
+        t_prev = t
+
+
+@dataclass
+class _ExtTrapBlock:
+    """One 1-D trap manifold block of :class:`LPLModelSimpleExtended`."""
+
+    kind: Literal["E", "r"]
+    axis: np.ndarray
+    weights: np.ndarray
+    G_bands: np.ndarray       # shape (n_bands, n_bins): bare trapping rate density phi_CS * I0 * rho_{0,b}
+    gsat_bands: np.ndarray    # shape (n_bands,): per-band saturation rate [s^-1]
+    k_iso: np.ndarray         # isothermal release rate at _T_iso
+    T_bar: float              # denominator of barrier exponent (Te_iso for BH, k_B T_iso for MN/Arr)
+    xi: float
+    x_ref: float
+    Q_c: float
+    p_Q: float
+    alpha_q: float
+    b_T: float
+
+    @property
+    def size(self) -> int:
+        return self.axis.size
+
+
+class LPLModelSimpleExtended(LPLModel):
+    """Extended 1-D trap model for simultaneous LPL and TL across temperatures and doses.
+
+    Supports three thermally assisted release laws on the ``E`` manifold (optionally paired
+    with an independent temperature-independent tunneling ``r`` manifold via ``manifold='Er'``):
+
+    - ``release_law='berthelot_hurd'`` (phonon-assisted / oscillating-barrier tunneling):
+      The ``E`` axis represents the dimensionless tunneling action ``u = 2 beta r - ln(nu_0 * 1 s)``
+      with release rate
+
+          k(u, T) = exp(-u + T_eff(T) / T_B),   T_eff(T) = (theta_E / 2) * coth(theta_E / (2 T)).
+
+      This produces a temperature-independent logarithmic TL onset slope ``d(ln I)/dT ~ 1/T_B``
+      and a quantum zero-point plateau for ``T << theta_E / 2``.
+
+    - ``release_law='meyer_neldel'`` (multi-excitation entropy compensation):
+      The ``E`` axis is trap depth ``E`` [eV] with release rate
+
+          k(E, T) = s00 * exp(E / (k_B T_MN) - E / (k_B T)).
+
+    - ``release_law='arrhenius'`` (standard thermal detrapping with free prefactor ``s0``):
+      The ``E`` axis is trap depth ``E`` [eV] with release rate
+
+          k(E, T) = s0 * exp(-E / (k_B T)).
+
+    During illumination, each Gaussian/skew-normal trap band ``b`` evolves with its own
+    finite capacity controlled by saturation rate ``g_sat_b`` (``g_sat_b -> 0`` recovers
+    unsaturating linear trapping), dose-dependent activated trapping ``xi_eff(Q_obs)``,
+    thermally activated exciton-polaron quenching ``1 / (1 + alpha_q(T) * Q_obs)``, and
+    optional thermal bleaching ``b(T)``:
+
+        dn_b/dt = G_b(x) * F(x, T, Q_obs) - [g_sat_b * F(x, T, Q_obs) + k(x, T) + b(T)] * n_b
+
+    where ``Q_obs(t) = amp_LPL * sum_b int n_b(x, t) dx`` is the observable stored charge
+    (in luminescence-integral units). After illumination, all bands on the same manifold
+    share the exact same release rate ``k(x, T)``, so their populations sum exactly into
+    a single state vector of length ``1 + n_E + n_r``, preserving full compatibility with
+    :class:`LPLModelSimple1D` callbacks, ``Datasets.fit_augmented``, and ``LPLModel.plot``.
+    """
+
+    name = "Extended 1D LPL/TL trap model"
+
+    def __init__(
+        self,
+        dataset: Dataset | None = None,
+        n_species: int = 1,
+        set_model: bool = False,
+        release_law: Literal["berthelot_hurd", "meyer_neldel", "arrhenius"] = "berthelot_hurd",
+    ):
+        self.manifold: Literal["E", "r", "Er"] = "Er"
+        self.release_law: Literal["berthelot_hurd", "meyer_neldel", "arrhenius"] = release_law
+        self.dose_dependent_filling: bool = True
+        self.exciton_polaron_quenching: bool = True
+        self.saturable_bands: bool = True
+        self.thermal_bleaching: bool = False
+        self.n_acum_steps: int = 80
+        self._blocks: tuple[_ExtTrapBlock, ...] = ()
+
+        super().__init__(dataset, n_species, set_model=False)
+
+        # Apply clean axis and band defaults for the selected release law
+        self.n_gaussians_trap_depth = 2
+        self.n_gaussians_tunneling = 1
+        self.r_min = 1.0
+        self.r_max = 35.0
+        self.n_r = 120
+        if self.release_law == "berthelot_hurd":
+            self.E_min = 0.0
+            self.E_max = 48.0
+            self.n_E = 180
+        else:
+            self.E_min = 0.01
+            self.E_max = 1.5
+            self.n_E = 150
+
+        self.params = self.init_params()
+        if set_model and dataset is not None:
+            dataset.model = self
+
+    @property
+    def _block_kinds(self) -> tuple[Literal["E", "r"], ...]:
+        return tuple(kind for kind in ("E", "r") if kind in self.manifold)
+
+    @property
+    def n_ode_states(self) -> int:
+        return 1 + sum(getattr(self, f"n_{kind}") for kind in self._block_kinds)
+
+    def _add_ext_distribution_params(self, params: Parameters, axis: Literal["E", "r"]) -> None:
+        n_gaussians, add_exp = self._distribution_options(axis)
+        if axis == "E":
+            if self.release_law == "berthelot_hurd":
+                default_locs = [20.0, 34.0, 27.0]
+                default_scales = [5.0, 4.5, 4.0]
+                default_skews = [0.0, -8.0, 0.0]
+                x_min, x_max, sc_min = self.E_min, self.E_max, 0.2
+            else:
+                default_locs = [0.20, 0.55, 0.35]
+                default_scales = [0.10, 0.18, 0.12]
+                default_skews = [0.0, -4.0, 0.0]
+                x_min, x_max, sc_min = self.E_min, self.E_max, 0.01
+        else:
+            default_locs = [8.0, 16.0]
+            default_scales = [6.0, 5.0]
+            default_skews = [0.0, 0.0]
+            x_min, x_max, sc_min = self.r_min, self.r_max, 0.2
+
+        for i in range(n_gaussians):
+            loc_v = default_locs[i] if i < len(default_locs) else 0.5 * (x_min + x_max)
+            sc_v = default_scales[i] if i < len(default_scales) else 0.15 * (x_max - x_min)
+            sk_v = default_skews[i] if i < len(default_skews) else 0.0
+            params.add(f"log_rho_amp_{axis}_{i}", value=0.0, min=-30.0, max=30.0, vary=True)
+            params.add(f"rho_loc_{axis}_{i}", value=loc_v, min=x_min, max=x_max, vary=True)
+            params.add(f"rho_scale_{axis}_{i}", value=sc_v, min=sc_min, max=x_max, vary=True)
+            params.add(f"rho_skew_{axis}_{i}", value=sk_v, min=-20.0, max=20.0, vary=(axis == "E" and i > 0))
+            if self.saturable_bands:
+                if axis == "E" and i == 0:
+                    # Shallow host band typically does not saturate; user can set vary=True if needed
+                    params.add(f"log_g_sat_{axis}_{i}", value=-10.0, min=-12.0, max=5.0, vary=False)
+                else:
+                    params.add(f"log_g_sat_{axis}_{i}", value=0.5, min=-6.0, max=5.0, vary=True)
+
+        if add_exp:
+            params.add(f"rho_exp_amp_{axis}", value=1.0, min=0.0, max=np.inf, vary=True)
+            params.add(f"rho_exp_lambda_{axis}", value=10.0, min=0.0, max=np.inf, vary=True)
+
+    def init_params(self) -> Parameters:
+        params = Parameters()
+
+        for kind in self._block_kinds:
+            self._add_ext_distribution_params(params, kind)
+
+        # Shared irradiance / detection scale (matching LPLModelSimple1D)
+        params.add("phi_CS", value=1.0, min=0.0, max=1.0, vary=False)
+        params.add("log_amp_LPL", value=-16.0, min=-30.0, max=20.0, vary=False)
+
+        # Tunneling manifold constants
+        if "r" in self.manifold:
+            params.add("log_s0_r", value=13.0, min=5.0, max=20.0, vary=False)
+            params.add("beta", value=1.0, min=0.0, max=np.inf, vary=False)
+
+        # Thermally assisted release law parameters
+        if "E" in self.manifold:
+            if self.release_law == "berthelot_hurd":
+                params.add("T_B", value=15.0, min=4.0, max=50.0, vary=True)
+                params.add("theta_E", value=150.0, min=1.0, max=350.0, vary=True)
+            elif self.release_law == "meyer_neldel":
+                params.add("log_s0", value=-0.5, min=-8.0, max=14.0, vary=True)
+                params.add("T_MN", value=490.0, min=320.0, max=3000.0, vary=True)
+            elif self.release_law == "arrhenius":
+                params.add("log_s0", value=5.0, min=-4.0, max=18.0, vary=True)
+            else:
+                raise ValueError(f"Unknown release_law {self.release_law!r}")
+
+            # Activated trap filling barrier
+            if self.release_law == "berthelot_hurd":
+                params.add("xi_sep", value=80.0, min=0.0, max=600.0, vary=self.dose_dependent_filling)
+                params.add("x_ref", value=15.5, min=0.0, max=35.0, vary=self.dose_dependent_filling)
+            else:
+                params.add("xi_sep", value=0.02, min=0.0, max=2.0, vary=self.dose_dependent_filling)
+                params.add("x_ref", value=0.05, min=0.0, max=0.6, vary=self.dose_dependent_filling)
+
+            if self.dose_dependent_filling:
+                params.add("log_Q_c", value=-4.8, min=-10.0, max=4.0, vary=True)
+                params.add("p_Q", value=0.3, min=0.05, max=5.0, vary=True)
+
+        # Thermally activated exciton-polaron quenching and optional bleaching
+        if self.exciton_polaron_quenching or self.thermal_bleaching:
+            params.add("E_aq", value=0.20, min=0.0, max=1.0, vary=True)
+        if self.exciton_polaron_quenching:
+            if "E" in self.manifold:
+                params.add("log_alpha_q", value=2.2, min=-6.0, max=8.0, vary=True)
+            if "r" in self.manifold:
+                params.add("log_alpha_q_r", value=0.0, min=-6.0, max=8.0, vary=True)
+        if self.thermal_bleaching:
+            params.add("log_b_300", value=-0.5, min=-6.0, max=4.0, vary=True)
+
+        return params
+
+    def _trap_axes(self) -> None:
+        key = (self.manifold, self.release_law, self.n_E, self.n_r, self.E_min, self.E_max, self.r_min, self.r_max)
+        if self.__dict__.get("_axes_key") == key:
+            return
+        if "E" in self.manifold:
+            self.Es = np.linspace(self.E_min, self.E_max, self.n_E)
+        if "r" in self.manifold:
+            self.rs = np.linspace(self.r_min, self.r_max, self.n_r)
+        self._axes_key = key
+
+    def _band_distributions(
+        self, params: Parameters, axis: Literal["E", "r"], xs: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(rho_bands, gsat_bands)`` with shapes ``(n_bands, xs.size)`` and ``(n_bands,)``."""
+        n_gaussians, add_exp = self._distribution_options(axis)
+        inv_sqrt_2pi = 0.3989422804014327
+        bands = []
+        gsats = []
+        for i in range(n_gaussians):
+            scale = params[f"rho_scale_{axis}_{i}"].value
+            z = (xs - params[f"rho_loc_{axis}_{i}"].value) / scale
+            rho_b = (
+                (10.0 ** params[f"log_rho_amp_{axis}_{i}"].value)
+                * (2.0 / scale)
+                * inv_sqrt_2pi
+                * np.exp(-0.5 * z * z)
+                * ndtr(params[f"rho_skew_{axis}_{i}"].value * z)
+            )
+            bands.append(rho_b)
+            g_name = f"log_g_sat_{axis}_{i}"
+            if self.saturable_bands and g_name in params:
+                gv = params[g_name].value
+                gsats.append(0.0 if gv <= -9.5 else 10.0**gv)
+            else:
+                gsats.append(0.0)
+
+        if add_exp:
+            rho_e = params[f"rho_exp_amp_{axis}"].value * np.exp(-xs / params[f"rho_exp_lambda_{axis}"].value)
+            bands.append(rho_e)
+            gsats.append(0.0)
+
+        return np.ascontiguousarray(np.vstack(bands), dtype=np.float64), np.asarray(gsats, dtype=np.float64)
+
+    @staticmethod
+    def effective_temperature(T: float | np.ndarray, theta_E: float) -> np.ndarray:
+        """Quantum effective temperature ``(theta_E / 2) * coth(theta_E / (2 T))``."""
+        T_arr = np.maximum(np.asarray(T, dtype=np.float64), 1.0)
+        if theta_E < 1e-4:
+            return T_arr
+        x = np.minimum(theta_E / (2.0 * T_arr), 50.0)
+        return (0.5 * theta_E) / np.tanh(x)
+
+    def release_rate(self, x: np.ndarray, T: float | np.ndarray, params: Parameters | None = None) -> np.ndarray:
+        """Evaluate the thermally assisted release rate ``k(x, T)`` on the ``E`` manifold."""
+        params = self.params if params is None else params
+        x_arr = np.asarray(x, dtype=np.float64)
+        if self.release_law == "berthelot_hurd":
+            T_eff = self.effective_temperature(T, params["theta_E"].value)
+            return np.exp(-x_arr + T_eff / params["T_B"].value)
+        if self.release_law == "meyer_neldel":
+            s00 = 10.0 ** params["log_s0"].value
+            T_MN = params["T_MN"].value
+            T_safe = np.maximum(np.asarray(T, dtype=np.float64), 1.0)
+            return s00 * np.exp(x_arr * (1.0 / (KB_EV * T_MN) - 1.0 / (KB_EV * T_safe)))
+        s0 = 10.0 ** params["log_s0"].value
+        T_safe = np.maximum(np.asarray(T, dtype=np.float64), 1.0)
+        return s0 * np.exp(-x_arr / (KB_EV * T_safe))
+
+    def get_band_distributions(self, params: Parameters | None = None, axis: Literal["E", "r"] = "E"):
+        """Return ``(axis_values, rho_bands, gsat_bands)`` for inspecting individual trap bands."""
+        params = self.params if params is None else params
+        self._trap_axes()
+        xs = self.Es if axis == "E" else self.rs
+        rho_bands, gsat_bands = self._band_distributions(params, axis, xs)
+        return xs, rho_bands, gsat_bands
+
+    def _prepare(self, params: Parameters) -> None:
+        self._trap_axes()
+        self.I0 = self.P_irr_mW * 1e-3 * self.lambda_irr_nm * 1e-9 / (sc.h * sc.c)
+        fill_pref = params["phi_CS"].value * self.I0
+        self._amp_obs = 10.0 ** params["log_amp_LPL"].value
+
+        # Temperature activation factor anchored at 300 K
+        if (self.exciton_polaron_quenching or self.thermal_bleaching) and "E_aq" in params:
+            E_aq = params["E_aq"].value
+            T_clamped = max(self._T_iso, 10.0)
+            t_fac = float(np.exp(-E_aq / (KB_EV * T_clamped) + E_aq / (KB_EV * 300.0)))
+        else:
+            t_fac = 1.0
+
+        b_T = (10.0 ** params["log_b_300"].value) * t_fac if (self.thermal_bleaching and "log_b_300" in params) else 0.0
+
+        blocks = []
+        for kind in self._block_kinds:
+            axis = self.Es if kind == "E" else self.rs
+            weights = self.trapezoid_weights(axis)
+            rho_bands, gsat_bands = self._band_distributions(params, kind, axis)
+            G_bands = np.ascontiguousarray(fill_pref * rho_bands, dtype=np.float64)
+
+            if kind == "E":
+                k_iso = np.ascontiguousarray(self.release_rate(axis, self._T_iso, params), dtype=np.float64)
+                if self.release_law == "berthelot_hurd":
+                    Te = float(self.effective_temperature(self._T_iso, params["theta_E"].value))
+                    T_bar = max(Te, 10.0)
+                else:
+                    T_bar = KB_EV * max(self._T_iso, 1.0)
+                xi = params["xi_sep"].value if "xi_sep" in params else 0.0
+                x_ref = params["x_ref"].value if "x_ref" in params else 0.0
+                if self.dose_dependent_filling and "log_Q_c" in params:
+                    Q_c = 10.0 ** params["log_Q_c"].value
+                    p_Q = params["p_Q"].value if "p_Q" in params else 1.0
+                else:
+                    Q_c = np.inf
+                    p_Q = 1.0
+                alpha_q = (
+                    (10.0 ** params["log_alpha_q"].value) * t_fac
+                    if (self.exciton_polaron_quenching and "log_alpha_q" in params)
+                    else 0.0
+                )
+            else:
+                s0_r = 10.0 ** params["log_s0_r"].value
+                beta = params["beta"].value
+                k_iso = np.ascontiguousarray(s0_r * np.exp(-2.0 * beta * axis), dtype=np.float64)
+                T_bar = 1.0
+                xi, x_ref, Q_c, p_Q = 0.0, 0.0, np.inf, 1.0
+                alpha_q = (
+                    (10.0 ** params["log_alpha_q_r"].value) * t_fac
+                    if (self.exciton_polaron_quenching and "log_alpha_q_r" in params)
+                    else 0.0
+                )
+
+            blocks.append(
+                _ExtTrapBlock(kind, axis, weights, G_bands, gsat_bands, k_iso, T_bar, xi, x_ref, Q_c, p_Q, alpha_q, b_T)
+            )
+        self._blocks = tuple(blocks)
+
+    def _iter_blocks(self):
+        start = 0
+        for block in self._blocks:
+            yield block, slice(start, start + block.size), slice(start + 1, start + 1 + block.size)
+            start += block.size
+
+    def _initial_traps(self) -> np.ndarray:
+        n_traps = self.n_ode_states - 1
+        if self.initial_state is None:
+            return np.zeros(n_traps, dtype=np.float64)
+        return np.asarray(self.initial_state[1 : 1 + n_traps], dtype=np.float64)
+
+    def _fill_isothermal(self, rho_start: np.ndarray, times: np.ndarray, sol: np.ndarray, charge: bool) -> None:
+        flux = sol[0]
+        flux[:] = 0.0
+        for block, trap_slice, state_slice in self._iter_blocks():
+            rho = np.asarray(rho_start[trap_slice], dtype=np.float64)
+            if charge:
+                nb = block.G_bands.shape[0]
+                pops = np.zeros((nb, block.size), dtype=np.float64)
+                if np.any(rho != 0.0):
+                    # Distribute any pre-existing trap population proportionally across bands
+                    g_sum = np.sum(block.G_bands, axis=0)
+                    for b in range(nb):
+                        pops[b] = np.where(g_sum > 0.0, rho * block.G_bands[b] / np.where(g_sum > 0.0, g_sum, 1.0), 0.0)
+                _iso_charge_multiband_nb(
+                    pops,
+                    block.axis,
+                    block.k_iso,
+                    block.G_bands,
+                    block.gsat_bands,
+                    block.weights,
+                    self._amp_obs,
+                    block.T_bar,
+                    block.xi,
+                    block.x_ref,
+                    block.Q_c,
+                    block.p_Q,
+                    block.alpha_q,
+                    block.b_T,
+                    times,
+                    sol[state_slice],
+                    flux,
+                    True,
+                )
+            else:
+                _iso_decay_nb(rho, block.k_iso, times, block.weights, sol[state_slice], flux, True)
+
+    def _fill_tl(self, rho_start: np.ndarray, t_lpl: np.ndarray, sol: np.ndarray, params: Parameters) -> None:
+        t_mid = np.empty_like(t_lpl)
+        t_mid[0] = 0.5 * t_lpl[0]
+        t_mid[1:] = 0.5 * (t_lpl[1:] + t_lpl[:-1])
+        T_mid = np.clip(self._eval_temperature(t_mid), 1.0, None)
+
+        flux = sol[0]
+        flux[:] = 0.0
+        for block, trap_slice, state_slice in self._iter_blocks():
+            if block.kind == "E":
+                rho = np.array(rho_start[trap_slice], dtype=np.float64)
+                if self.release_law == "berthelot_hurd":
+                    _tl_decay_bh_nb(
+                        rho,
+                        block.axis,
+                        params["T_B"].value,
+                        params["theta_E"].value,
+                        t_lpl,
+                        T_mid,
+                        block.weights,
+                        sol[state_slice],
+                        flux,
+                        True,
+                    )
+                elif self.release_law == "meyer_neldel":
+                    _tl_decay_mn_nb(
+                        rho,
+                        block.axis,
+                        10.0 ** params["log_s0"].value,
+                        params["T_MN"].value,
+                        t_lpl,
+                        T_mid,
+                        block.weights,
+                        sol[state_slice],
+                        flux,
+                        True,
+                    )
+                else:
+                    _tl_decay_mn_nb(
+                        rho,
+                        block.axis,
+                        10.0 ** params["log_s0"].value,
+                        0.0,
+                        t_lpl,
+                        T_mid,
+                        block.weights,
+                        sol[state_slice],
+                        flux,
+                        True,
+                    )
+            else:
+                _iso_decay_nb(rho_start[trap_slice], block.k_iso, t_lpl, block.weights, sol[state_slice], flux, True)
+
+    def isothermal_solution(self, u0: np.ndarray, times: np.ndarray, T: float, params: Parameters, irradiation: bool = True) -> np.ndarray:
+        self._T_iso = float(T)
+        self._prepare(params)
+        times = np.asarray(times, dtype=np.float64)
+        sol = np.empty((self.n_ode_states, times.size), dtype=np.float64)
+        self._fill_isothermal(np.asarray(u0[1:], dtype=np.float64), times, sol, irradiation)
+        return sol
+
+    def TL_solution_decay(self, u0: np.ndarray, params: Parameters) -> np.ndarray:
+        t_lpl = np.asarray(self.t_lpl, dtype=np.float64)
+        self._T_iso = float(self._eval_temperature(t_lpl[:1])[0])
+        self._prepare(params)
+        sol = np.empty((self.n_ode_states, t_lpl.size), dtype=np.float64)
+        self._fill_tl(np.asarray(u0[1:], dtype=np.float64), t_lpl, sol, params)
+        return sol
+
+    def simulate(self, params: Parameters | None = None, times: np.ndarray | None = None) -> np.ndarray:
+        params = self.params if params is None else params
+
+        self.t_lpl = self.dataset.times if self.dataset is not None else times
+        t_lpl = np.asarray(self.t_lpl, dtype=np.float64)
+        self.t_lpl = t_lpl
+        T_lpl = self._eval_temperature(t_lpl)
+        self._T_iso = float(T_lpl[0])
+        self._prepare(params)
+
+        rho_start = self._initial_traps()
+        if self.exposure_time_s is not None and self.exposure_time_s > 0:
+            n_steps = max(int(self.n_acum_steps), 2)
+            self.t_acum = np.concatenate(([0.0], np.geomspace(1e-4 * self.exposure_time_s, self.exposure_time_s, n_steps - 1)))
+            acc = np.empty((self.n_ode_states, self.t_acum.size), dtype=np.float64)
+            self._fill_isothermal(rho_start, self.t_acum, acc, True)
+            self.accum_phase_solution = acc
+            rho_start = np.ascontiguousarray(acc[1:, -1])
+        else:
+            self.accum_phase_solution = None
+
+        dec = np.empty((self.n_ode_states, t_lpl.size), dtype=np.float64)
+        if np.ptp(T_lpl) < 1e-6:
+            self._fill_isothermal(rho_start, t_lpl, dec, False)
+        else:
+            self._fill_tl(rho_start, t_lpl, dec, params)
+        self.lpl_phase_solution = dec
+
+        if self.post_simulate_callback is not None:
+            self.post_simulate_callback(self)
+
+        self.process_solution(params)
+
+    def process_solution(self, params: Parameters | None = None):
+        params = self.params if params is None else params
+        sol = self.lpl_phase_solution
+
+        pair = np.zeros(sol.shape[1], dtype=np.float64)
+        for block, _, state_slice in self._iter_blocks():
+            pair += block.weights @ sol[state_slice]
+        self.pair_conc = pair[:, None]
+
+        amp = 10.0 ** params["log_amp_LPL"].value
+        if self.PLQY_fun is None:
+            PLQY = np.ones(sol.shape[1])
+        else:
+            PLQY = np.atleast_1d(self.PLQY_fun(self._eval_temperature(self.t_lpl)))
+        self.matrix_opt = amp * sol[0][:, None] * PLQY[:, None]
+
+
+class LPLModelBerthelotHurd(LPLModelSimpleExtended):
+    """Phonon-assisted / oscillating-barrier tunneling (Berthelot-Hurd) LPL + TL model.
+
+    Convenience subclass of :class:`LPLModelSimpleExtended` with
+    ``release_law='berthelot_hurd'`` preset:
+
+        k(u, T) = exp(-u + T_eff(T) / T_B),   T_eff(T) = (theta_E / 2) * coth(theta_E / (2 T)).
+    """
+
+    name = "Berthelot-Hurd phonon-assisted tunneling LPL/TL model"
+
+    def __init__(self, dataset: Dataset | None = None, n_species: int = 1, set_model: bool = False):
+        super().__init__(dataset=dataset, n_species=n_species, set_model=set_model, release_law="berthelot_hurd")
+
+
+class LPLModelMeyerNeldel(LPLModelSimpleExtended):
+    """Meyer-Neldel compensation thermal-detrapping LPL + TL model.
+
+    Convenience subclass of :class:`LPLModelSimpleExtended` with
+    ``release_law='meyer_neldel'`` preset:
+
+        k(E, T) = s00 * exp(E / (k_B T_MN) - E / (k_B T)).
+    """
+
+    name = "Meyer-Neldel compensation LPL/TL model"
+
+    def __init__(self, dataset: Dataset | None = None, n_species: int = 1, set_model: bool = False):
+        super().__init__(dataset=dataset, n_species=n_species, set_model=set_model, release_law="meyer_neldel")
+

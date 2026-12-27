@@ -6,7 +6,6 @@ app = marimo.App(width="full")
 
 @app.cell
 def _():
-    # from openpyxl import load_workbook
     import marimo as mo
     import sys
     import numpy as np
@@ -30,12 +29,14 @@ def _():
 def _(mo):
     mo.md(r"""
     ### 1% mMTDATA in PPT (thin sample 20261203)
+
+    Analysis of thermal quenching. The sample was first discharged by heating it to 500K and then from 12K, it was irradiated with 375 nm laser for 50ms (4mW) and spectra were recorded (cca 8 s exposure time). So all of the emission was recorded on one flash, including longer-lived phosphorescence at lower T (<100K). This was recorded every 5 K during temperature ramp. Then, spectra were plotted, integrated and integrated curve was fitted with a polynomial to use it for PLQY (thermal quenching) for fitting.
     """)
 
 
 @app.cell
 def _(glob, mpl, np, path, pd, plt, re):
-    _dirpath = '../LPL-PSL-TL/20261203/1% mMTDATA in PPT thin sample - daiso clips/PLTempDep_4mW_50ms'
+    _dirpath = '/Users/dominik/Library/CloudStorage/OneDrive-OIST/Projects/LPL model and chemiluminiescence project/LPL-PSL-TL/20261203/1% mMTDATA in PPT thin sample - daiso clips/PLTempDep_4mW_50ms/'
     # files as 001_PL_10.417K_exposure_8000ms.csv … one spectrum per file
     file_pattern = re.compile('PL_([0-9.]+)K_exposure_')
     # '%matplotlib inline' command supported automatically in marimo

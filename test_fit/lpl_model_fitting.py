@@ -109,6 +109,14 @@ def _(COLORS, c):
 def _(mo):
     mo.md(r"""
     ## Fitting of LPL-TL data of 1% mMTDATA in PPT thin film (2026-12-03)
+
+    In this notebook, 5 variations are used for simple model (not looking at the early time scales which includes fluorescene and phosphorescence decays), so LPL data are staring from 5s:
+
+    - only `r` manifold
+    - only `E` manifold
+    - independently decaying `r` and `E` manifolds (no dose-dependent trapping)
+    - independently decaying `r` and `E` manifolds (with dose-dependent trapping)
+    - full 2D model with both `r` and `E` manifolds
     """)
 
 
@@ -175,7 +183,7 @@ def _(np, plt):
 
 @app.cell
 def _(Dataset, Datasets, glob, np, path, plt):
-    dirpath = '../LPL-PSL-TL/20261203/1% mMTDATA in PPT thin sample - daiso clips/LPLTLs 2mW/'
+    dirpath = '/Users/dominik/Library/CloudStorage/OneDrive-OIST/Projects/LPL model and chemiluminiescence project/LPL-PSL-TL/20261203/1% mMTDATA in PPT thin sample - daiso clips/LPLTLs 2mW/'
     Ts = [12, 100, 200, 300]
     # Ts = [12, 100]
     exp_times = [0.001, 0.01, 0.1, 1]
@@ -190,6 +198,8 @@ def _(Dataset, Datasets, glob, np, path, plt):
         blank = Dataset.from_file(path.join(folder_TL_blank, 'merged_data.csv'), skip_header=0, delimiter=',', log_resample=False, remove_negative_rows=True, dataset_type='TSL')
         TTL_blank = blank.tempA.copy()
         yTL_blank = blank.matrix.squeeze().copy()
+        # the blank at 200K was quite off due to external light and poor shielding, so I manually subtract some empiric value
+        # next time, it will be done in a dark box
         yTL_blank = yTL_blank + (-2e-08 if T == 200 else 0)
         for exp_time in exp_times:
             fname_lpl = glob(f'{dirpath}/LPLs_T={T:.1f}K/*exp_time={exp_time:g}s', recursive=False)[0]  # blank TL for this charging temperature
@@ -260,12 +270,12 @@ def _(mo):
 
 
 @app.cell
-def _(LPLModelSimple1D, WeightType, ds, np, plot_results):
+def _(LPLModelSimple1D, WeightType, np):
     def prepare_simulate1D(ds, manifold: str = 'Er', dose_dependent_filling: bool = False, plot_individual_results: bool = False):
 
         ds_chosen = ds  #[idxs]
         models = [LPLModelSimple1D(d, set_model=True) for d in ds_chosen]
-    
+
         def post_simulate_factory(idx: int):
             def post_sim(instance):
                 if idx == len(models) - 1:
@@ -273,40 +283,40 @@ def _(LPLModelSimple1D, WeightType, ds, np, plot_results):
                 if idx % 2 == 0:  # for LPL dataset, set next TL dataset initial state to previous LPL_dataset last state
                     models[idx + 1].initial_state = models[idx].lpl_phase_solution[:, -1]
             return post_sim
-    
+
         def temp_fun_fac(T: float):
             return lambda t: T
-    
-    
+
+
         for i, model in enumerate(models):
             # model.simulation_method = 'semianalytical'  # 'ode' #  semianalytical
             model.manifold = manifold
-            model.dose_dependent_filling = True
+            model.dose_dependent_filling = dose_dependent_filling
             model.update_options(n_species=1, n_gaussians_trap_depth=2, n_gaussians_tunneling=1, n_E = 150, n_r=150, E_max = 1.4, E_min=0.01, r_min=1, r_max=40)
             model.fitter_kwds = dict(ftol=1e-3, xtol=1e-8, gtol=1e-8, loss='linear', verbose=2, jac='2-point', x_scale='jac', diff_step=1e-4, max_nfev=100)
-    
+
             model.post_simulate_callback = post_simulate_factory(i)   #post_simulate  #
             # model.initial_state = None
             # even numbers are LPL, odd are TL curves after LPL ones
-    
+
             # add thermal quenching
             TQ_coefs = np.array([7.71827840e-22, -1.69255021e-18,  1.54876224e-15, -7.67867325e-13,
                 2.24112441e-10, -3.91214479e-08,  3.96033165e-06, -2.19763672e-04,
                 5.67703368e-03,  9.48457151e-01])
             model.PLQY_fun = np.poly1d(TQ_coefs)
-    
+
             model.P_irr_mW = 2
             if model.dataset.isLPL:
                 model.temp_fun = temp_fun_fac(model.dataset.start_T)
             else:  # TSL
                 model.temp_fun = np.polynomial.Polynomial.fit(model.dataset.times, model.dataset.tempA, deg=20)
                 # model.overall_weight = 10
-    
+
             model.lambda_irr_nm = 375
             model.exposure_time_s = model.dataset.exposure_time_s
             model.weight_type = WeightType.LOG
             model.weighting_thresh = 1e-8
-    
+
             # E - manifold
 
             if 'E' in manifold:
@@ -342,39 +352,39 @@ def _(LPLModelSimple1D, WeightType, ds, np, plot_results):
 
             if dose_dependent_filling and 'E' in manifold:
                 model.params['log_Q_c'].set(value=12.9, vary=True)
-                model.params['p_Q'].set(value=1, vary=True)
-    
+                model.params['p_Q'].set(value=1, vary=False)
+
             model.simulate()
-    
+
             # mo.output.append(model.params)
             # mo.Html(lmfit.printfuncs.params_html_table(model.params))
             # display(model.params)
-    
+
             if plot_individual_results:
                 if model.manifold == 'E':
                     if model.dataset.isLPL:
                         model.plot("dist-acum-e", "decay-curve", "dist-decay-e", nrows=1, show_data=True)
                     else:
                         model.plot("decay-curve-r", "dist-decay-e", nrows=1, show_data=True, lin_x=True, T_x_axis=True)
-    
+
                 elif model.manifold == 'r':
                     if model.dataset.isLPL:
                         model.plot("dist-acum-r", "decay-curve-r", "dist-decay-r", nrows=1, show_data=True)
                     else:
                         model.plot("decay-curve-r", "dist-decay-r",  nrows=1, show_data=True, lin_x=True, T_x_axis=True)
-    
+
                 elif model.manifold == 'Er':
-    
+
                     if model.dataset.isLPL:
                         model.plot("dist-acum-r", "dist-acum-e", "decay-curve", "dist-decay-r", "dist-decay-e", nrows=1, show_data=True)
                     else:
                         model.plot("decay-curve-r", "dist-decay-r", "dist-decay-e",  nrows=1, show_data=True, lin_x=True, T_x_axis=True)
-    
+
             # print(model.weighted_residuals())
 
 
-    prepare_simulate1D(ds, 'r', False, False)
-    plot_results(ds)
+    # prepare_simulate1D(ds, 'r', False, False)
+    # plot_results(ds)
     return (prepare_simulate1D,)
 
 
@@ -385,7 +395,7 @@ def _(mo):
     """)
 
 
-@app.cell
+@app.cell(expand_output=True)
 def _(ds, plot_results, prepare_simulate1D):
     # 
     prepare_simulate1D(ds, 'r', False, False)
@@ -427,7 +437,7 @@ def _(mo):
     """)
 
 
-@app.cell
+@app.cell(expand_output=True)
 def _(ds, plot_results, prepare_simulate1D):
 
     # 
@@ -448,7 +458,7 @@ def _(mo):
     """)
 
 
-@app.cell
+@app.cell(expand_output=True)
 def _(ds, plot_results, prepare_simulate1D):
 
     prepare_simulate1D(ds, 'Er', True, False) # TODO fix some params - cannot fit properly
@@ -459,18 +469,6 @@ def _(ds, plot_results, prepare_simulate1D):
 
     plot_results(ds)
     res_Erd
-
-
-@app.cell(expand_output=True)
-def _():
-    # pars = list(model.params.keys())
-    # # pars.remove('k_CT_rnr')
-
-    # # indexes = np.asarray(range((len(Ts)) * (len(exp_times) + 1)))
-    # # group_params_indexes = np.array_split(indexes, len(Ts))
-    # # ds_chosen.fit_augmented(global_param_names=pars, group_params={'k_CT_rnr': group_params_indexes})
-    # ds_chosen.fit_augmented(global_param_names=pars)
-    return
 
 
 @app.cell
@@ -519,8 +517,8 @@ def _(LPLModelSimple2D, WeightType, ds, np, plot_results):
     def temp_fun_fac_1(T: float):
         return lambda t: T
     for i_2, model_2 in enumerate(models_1):
-        model_2.update_options(n_species=1, n_gaussians_trap_depth=2, n_gaussians_tunneling=1, n_E=50, n_r=50, E_max=1.4, E_min=0.01, r_min=1, r_max=40)
-        model_2.fitter_kwds = dict(ftol=0.001, xtol=1e-08, gtol=1e-08, loss='linear', verbose=2, jac='2-point', x_scale='jac', diff_step=0.0001, max_nfev=100)  # model.simulation_method = 'semianalytical'  # 'ode' #  semianalytical
+        model_2.update_options(n_species=1, n_gaussians_trap_depth=1, n_gaussians_tunneling=1, n_E=40, n_r=40, E_max=1.4, E_min=0.01, r_min=1, r_max=35)
+        model_2.fitter_kwds = dict(ftol=0.1, xtol=1e-01, gtol=1e-01, loss='linear', verbose=2, jac='1-point', x_scale='jac', max_nfev=100)  # model.simulation_method = 'semianalytical'  # 'ode' #  semianalytical
         model_2.post_simulate_callback = post_simulate_factory_1(i_2)
         TQ_coefs_1 = np.array([7.7182784e-22, -1.69255021e-18, 1.54876224e-15, -7.67867325e-13, 2.24112441e-10, -3.91214479e-08, 3.96033165e-06, -0.000219763672, 0.00567703368, 0.948457151])
         model_2.PLQY_fun = np.poly1d(TQ_coefs_1)
@@ -529,20 +527,20 @@ def _(LPLModelSimple2D, WeightType, ds, np, plot_results):
             model_2.temp_fun = temp_fun_fac_1(model_2.dataset.start_T)  # even numbers are LPL, odd are TL curves after LPL ones
         else:
             model_2.temp_fun = np.polynomial.Polynomial.fit(model_2.dataset.times, model_2.dataset.tempA, deg=20)  # add thermal quenching
-            model_2.overall_weight = 10
+            # model_2.overall_weight = 10
         model_2.lambda_irr_nm = 375
         model_2.exposure_time_s = model_2.dataset.exposure_time_s
         model_2.weight_type = WeightType.LOG
         model_2.weighting_thresh = 1e-08
         model_2.params['log_rho_amp_E_0'].set(value=0.3, vary=True)
         model_2.params['rho_loc_E_0'].set(value=0.7, vary=True)  # TSL
-        model_2.params['rho_scale_E_0'].set(value=0.4, vary=True)
+        model_2.params['rho_scale_E_0'].set(value=0.3, vary=True)
         model_2.params['rho_skew_E_0'].set(value=0, vary=False)
 
-        model_2.params['log_rho_amp_E_1'].set(value=0.4, vary=True)
-        model_2.params['rho_loc_E_1'].set(value=0.5, vary=True)
-        model_2.params['rho_scale_E_1'].set(value=0.3, vary=True)  # E - manifold
-        model_2.params['rho_skew_E_1'].set(value=0, vary=False)
+        # model_2.params['log_rho_amp_E_1'].set(value=0.4, vary=True)
+        # model_2.params['rho_loc_E_1'].set(value=0.5, vary=True)
+        # model_2.params['rho_scale_E_1'].set(value=0.3, vary=True)  # E - manifold
+        # model_2.params['rho_skew_E_1'].set(value=0, vary=False)
 
         model_2.params['log_rho_amp_r_0'].set(value=2, vary=True)
         model_2.params['rho_loc_r_0'].set(value=10, vary=True)
@@ -553,19 +551,20 @@ def _(LPLModelSimple2D, WeightType, ds, np, plot_results):
         model_2.params['log_amp_LPL'].set(value=-16, vary=False)
         model_2.params['phi_CS'].set(value=1, vary=False)
         model_2.simulate()
-    
+
     plot_results(ds_chosen_1)  # r - manifold  # display(model.params)  # if model.dataset.isLPL:  #     model.plot("dist-acum-r", "dist-acum-e", "decay-curve", "dist-decay-r", "dist-decay-e", nrows=1, show_data=True)  # else:  #     model.plot("decay-curve-r", "dist-decay-r", "dist-decay-e", "dist-decay-2d", t_2D=1000, nrows=1, show_data=True, lin_x=True, T_x_axis=True, cmap='hot_r')
     return ds_chosen_1, model_2, models_1
 
 
 @app.cell
 def _(ds_chosen_1, model_2):
-    pars_1 = list(model_2.params.keys())
+    pars = list(model_2.params.keys())
     # pars.remove('k_CT_rnr')
     # indexes = np.asarray(range((len(Ts)) * (len(exp_times) + 1)))
     # group_params_indexes = np.array_split(indexes, len(Ts))
     # ds_chosen.fit_augmented(global_param_names=pars, group_params={'k_CT_rnr': group_params_indexes})
-    ds_chosen_1.fit_augmented(global_param_names=pars_1)
+    ds_chosen_1.fit_augmented(global_param_names=pars)
+    # model_2.params
 
 
 @app.cell
@@ -575,7 +574,12 @@ def _(ds_chosen_1, models_1, plot_results):
         if model_3.dataset.isLPL:
             model_3.plot('dist-acum-r', 'dist-acum-e', 'decay-curve', 'dist-decay-r', 'dist-decay-e', nrows=1, show_data=True)
         else:
-            model_3.plot('decay-curve-r', 'dist-decay-r', 'dist-decay-e', 'dist-decay-2d', t_2D=1000, nrows=1, show_data=True, lin_x=True, T_x_axis=True, cmap='hot_r')
+            model_3.plot('decay-curve-r', 'dist-decay-r', 'dist-decay-e', 'dist-decay-2d', t_2D=5, nrows=1, show_data=True, lin_x=True, T_x_axis=True, cmap='hot_r')
+
+
+@app.cell
+def _():
+    return
 
 
 if __name__ == "__main__":

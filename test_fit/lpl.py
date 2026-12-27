@@ -81,12 +81,16 @@ def _():
 def _(mo):
     mo.md(r"""
     ## 1% mMTDATA in PPT LPLs and TLs (20261203), thin sample
+
+    The sandwitched-sample was prepared by putting a mixture 1% mMTDATA in PPT to a quartz plate (30 x 20 mm) , then mixing a bit and puting another plate on top and squeazing, making a thin later of the mixture. Then it was placed into a cold head with 2 clips so all quartz surface is placed on the metal gold-plated copper head. Then closed and vacuum established. From the 45 degree size, a 375 laser was attached through a window. The laser has a 400 short pass filter and a diffuser so it iluminates basically all sample surface. The laser energy for this experiment was set to 2mW and various exposure times were used: [1e-4, 1e-3, 1e-2, 1e-1, 1] s. From the front side of the sample through another window, there a is colimating lens, then a shutter, OD filter, then 400-750 nm band pass filter and then another focusing lens and PMT module which was cooled to 18 degrees C.
+
+    The measurement was done as follows: First, sample was heated to 500K and kept there for some while to remove all stored charges. Then the run was started. The sample was set to [12, 100, 200, 300] K starting temperature and blank TL measurement was recorded: just TL run (no excitation). Then again cooled to starting temp and the exposure time as mentioned before were used, then LPL (isothermal luminecence) was measured for 2 hours as long the signal was above the threshold. Then TL run to 500K was recorded (5K/min ramp). The whole measurement took about 6 days. First, 200K measurement was done to check if everything was working. From the analysis if the data and then sample after the expperiment, it looks like part of the film crystallized, so maybe the sample may not behave the same way all the runs as the phase may have been changing.
     """)
 
 
 @app.cell
 def _(format_time_label, log_bin_reduction_average, np, path, pd, plt):
-    dirpath = '../LPL-PSL-TL/20261203/1% mMTDATA in PPT thin sample - daiso clips/LPLTLs 2mW/'
+    dirpath = '/Users/dominik/Library/CloudStorage/OneDrive-OIST/Projects/LPL model and chemiluminiescence project/LPL-PSL-TL/20261203/1% mMTDATA in PPT thin sample - daiso clips/LPLTLs 2mW/'
     Ts = [12, 100, 200, 300]
     exp_times = [0.0001, 0.001, 0.01, 0.1, 1]
     _fig, _axes = plt.subplots(2, 4, figsize=(22, 10))
@@ -265,6 +269,11 @@ def _(displayed, exp_times, np, plt):
         _ax.legend(frameon=False, loc='best', fontsize=8)
     _fig.tight_layout()
     plt.show()
+
+
+@app.cell
+def _():
+    return
 
 
 if __name__ == "__main__":
